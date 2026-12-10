@@ -31,7 +31,7 @@ scratch/
 # 3. Repository Configuration & Environment
 !.gitignore
 !LICENSE
-!README.md
+README.md
 !requirements.txt
 !environment.yml
 

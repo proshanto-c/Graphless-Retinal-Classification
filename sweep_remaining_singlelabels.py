@@ -457,7 +457,7 @@ def main() -> None:
                 "image_size": args.image_size,
                 "patch_size": args.patch_size,
                 "connectivity": args.connectivity,
-                "prediction_level": "dual_hub",
+                "prediction_level": "image",
                 "train_frame": train_frame,
             }
 
@@ -511,14 +511,14 @@ def main() -> None:
             num_layers=n_layers,
             dropout=dropout,
             heads=heads,
-            prediction_level="dual_hub",
             initial_biases=adaptive_biases,
             use_context=False,          # Strictly Image-Only
             use_image_features=True,
             backbone=args.backbone,
-            patch_connectivity=args.connectivity,
             image_size=args.image_size,
             patch_size=args.patch_size,
+            demo_corr_matrix=train_dataset.demo_corr_matrix,
+            label_corr_matrix=train_dataset.label_corr_matrix,
         ).to(device)
 
         if getattr(args, "compile", False) and os.name != 'nt':
@@ -536,6 +536,7 @@ def main() -> None:
 
         trial_config = {
             "experiment": f"final_sweep_singlelabel_{label}",
+            "architecture": "fully_connected_sdpa",
             "target": label,
             "label_pretty_name": pretty_name,
             "part": part_num,

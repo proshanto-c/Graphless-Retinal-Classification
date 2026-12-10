@@ -39,12 +39,12 @@ def create_dataloader(
     is_graph: bool = False
 ):
     """
-    A standardized DataLoader constructor. Automatically routes to the PyTorch Geometric
-    DataLoader if is_graph=True, allowing HeteroData objects to be batched correctly.
+    A standardized DataLoader constructor. When is_graph=True, attaches the dataset's
+    dense collate_fn if defined.
     """
     generator = torch.Generator()
     generator.manual_seed(seed)
-    
+
     kwargs = {
         "dataset": dataset,
         "batch_size": batch_size,
@@ -55,22 +55,15 @@ def create_dataloader(
         "worker_init_fn": worker_init_fn,
         "generator": generator,
     }
-    
+
     if num_workers > 0:
         kwargs["persistent_workers"] = True
-        kwargs["prefetch_factor"] = prefetch_factor
-        
-    if is_graph:
-        kwargs["pin_memory"] = True
-        if num_workers > 0:
-            kwargs["persistent_workers"] = True
-            kwargs["prefetch_factor"] = prefetch_factor if prefetch_factor is not None else 3
-        else:
-            kwargs["persistent_workers"] = False
-            kwargs["prefetch_factor"] = None
+        kwargs["prefetch_factor"] = prefetch_factor if prefetch_factor is not None else 2
 
-        from torch_geometric.loader import DataLoader as PyGDataLoader
-        return PyGDataLoader(**kwargs)
-    else:
-        from torch.utils.data import DataLoader as StandardDataLoader
-        return StandardDataLoader(**kwargs)
+    if is_graph:
+        collate_fn = getattr(dataset, "collate_fn", None)
+        if collate_fn is not None:
+            kwargs["collate_fn"] = collate_fn
+
+    from torch.utils.data import DataLoader
+    return DataLoader(**kwargs)

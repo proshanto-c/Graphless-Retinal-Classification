@@ -760,7 +760,7 @@ def main() -> None:
                 "image_size": args.image_size,
                 "patch_size": args.patch_size,
                 "connectivity": args.connectivity,
-                "prediction_level": "dual_hub",
+                "prediction_level": "image",
                 "train_frame": train_frame,
                 "load_images": load_images,
             }
@@ -844,7 +844,7 @@ def main() -> None:
             print(f"[{run_id}] Already evaluated and complete on disk. Skipping (use --force to retrain or --re-evaluate to re-evaluate).\n")
             continue
 
-        # Initialize Heterogeneous Model
+        # Initialize Full-Graph Dense SDPA Model
         model = PatientGraphModel(
             num_labels=num_labels,
             demographic_specs=demo_specs,
@@ -852,14 +852,14 @@ def main() -> None:
             num_layers=n_layers,
             dropout=dropout,
             heads=heads,
-            prediction_level="dual_hub",
             initial_biases=adaptive_biases,
             use_context=use_context,
             use_image_features=use_image_features,
             backbone=args.backbone,
-            patch_connectivity=args.connectivity,
             image_size=args.image_size,
             patch_size=args.patch_size,
+            demo_corr_matrix=train_dataset.demo_corr_matrix,
+            label_corr_matrix=train_dataset.label_corr_matrix,
         ).to(device)
 
         if getattr(args, "compile", False) and os.name != "nt":
@@ -882,6 +882,7 @@ def main() -> None:
         # Standardized schema compatible with evaluate_all.py
         trial_config = {
             "experiment": f"{target_key}_{modality}",
+            "architecture": "fully_connected_sdpa",
             "target": target_key,
             "label_pretty_name": pretty_name,
             "labels": label_columns,

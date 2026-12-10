@@ -42,14 +42,22 @@ def graph_epoch(
         optimizer.zero_grad(set_to_none=True)
     
     for i, batch in enumerate(pbar):
-        batch = batch.to(device)
+        if isinstance(batch, dict):
+            batch = {
+                k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v
+                for k, v in batch.items()
+            }
+            targets_tensor = batch["y"]
+        else:
+            batch = batch.to(device)
+            targets_tensor = batch.y
         
         with torch.set_grad_enabled(is_training):
             # 1. Forward Pass using modular autocast context
             with autocast_context(amp_enabled):
                 logits = model(batch)
-                # Reshape batch.y to match logits dynamically
-                loss = criterion(logits, batch.y.view_as(logits).float())
+                # Reshape targets to match logits dynamically
+                loss = criterion(logits, targets_tensor.view_as(logits).float())
                 if is_training and accum_steps > 1:
                     loss_scaled = loss / accum_steps
                 else:
@@ -70,14 +78,14 @@ def graph_epoch(
                         optimizer.zero_grad(set_to_none=True)
 
         # 3. Batch Tracking
-        bs = int(batch.y.size(0))
+        bs = int(targets_tensor.size(0))
         current_loss = float(loss.item())
         total_loss += current_loss * bs
         total_examples += bs
         
         pbar.set_postfix({"loss": f"{current_loss:.4f}"})
         
-        all_targets.append(batch.y.detach().cpu().numpy())
+        all_targets.append(targets_tensor.detach().cpu().numpy())
         all_probs.append(torch.sigmoid(logits).detach().cpu().numpy())
 
     # 4. Aggregation

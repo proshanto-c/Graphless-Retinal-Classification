@@ -356,7 +356,7 @@ def main() -> None:
         "image_size": args.image_size,
         "patch_size": args.patch_size,
         "connectivity": args.connectivity,
-        "prediction_level": "dual_hub",
+        "prediction_level": "image",
         "train_frame": train_frame
     }
 
@@ -452,14 +452,14 @@ def main() -> None:
             num_layers=n_layers,
             dropout=dropout,
             heads=heads,
-            prediction_level="dual_hub",
             initial_biases=adaptive_biases,
             use_context=False,          # Image-Only model baseline
             use_image_features=True,    # Image features enabled
             backbone=args.backbone,
-            patch_connectivity=args.connectivity,
             image_size=args.image_size,
             patch_size=args.patch_size,
+            demo_corr_matrix=train_dataset.demo_corr_matrix,
+            label_corr_matrix=train_dataset.label_corr_matrix,
         ).to(device)
 
         if getattr(args, "compile", False) and os.name != 'nt':
@@ -473,7 +473,7 @@ def main() -> None:
         gnn_lr = args.learning_rate
         cnn_lr = args.cnn_learning_rate
 
-        if lr_strategy == "split" and any(p.requires_grad for p in model.cnn.parameters()):
+        if lr_strategy == "split" and getattr(model, "cnn", None) is not None and any(p.requires_grad for p in model.cnn.parameters()):
             cnn_params = [p for p in model.cnn.parameters() if p.requires_grad]
             cnn_param_ids = set(id(p) for p in cnn_params)
             gnn_params = [p for p in model.parameters() if p.requires_grad and id(p) not in cnn_param_ids]
@@ -494,6 +494,7 @@ def main() -> None:
 
         trial_config = {
             "experiment": experiment_type,
+            "architecture": "fully_connected_sdpa",
             "mode": target_mode,
             "labels": label_columns,
             "no_context": True,
@@ -586,7 +587,7 @@ def main() -> None:
             current_val_loss = val_res["loss"]
 
             raw_model = getattr(model, "_orig_mod", model)
-            cnn_has_trainable = hasattr(raw_model, "cnn") and any(p.requires_grad for p in raw_model.cnn.parameters())
+            cnn_has_trainable = getattr(raw_model, "cnn", None) is not None and any(p.requires_grad for p in raw_model.cnn.parameters())
             if args.backbone == "retfound" and not cnn_has_trainable:
                 state_dict_to_save = {k: v for k, v in raw_model.state_dict().items() if not k.startswith("cnn.")}
             else:
