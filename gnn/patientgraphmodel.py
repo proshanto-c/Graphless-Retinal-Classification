@@ -16,6 +16,44 @@ class DemographicSpec:
     vocab: Optional[Dict[str, int]] = None
 
 
+class ViTPatchEmbed(nn.Module):
+    """
+    Direct ViT-style non-overlapping patchification and linear projection
+    without positional embeddings.
+    """
+
+    def __init__(
+        self,
+        image_size: int = 512,
+        patch_size: int = 32,
+        in_channels: int = 3,
+        hidden_dim: int = 128,
+    ) -> None:
+        super().__init__()
+        if image_size % patch_size != 0:
+            raise ValueError(
+                f"image_size ({image_size}) must be divisible by patch_size ({patch_size})."
+            )
+        self.image_size = image_size
+        self.patch_size = patch_size
+        self.grid_h = image_size // patch_size
+        self.grid_w = image_size // patch_size
+        self.n_patches = self.grid_h * self.grid_w
+
+        self.proj = nn.Conv2d(in_channels, hidden_dim, kernel_size=patch_size, stride=patch_size)
+        self.norm = nn.LayerNorm(hidden_dim)
+
+    def forward(self, imgs: torch.Tensor) -> torch.Tensor:
+        if imgs.shape[-2:] != (self.image_size, self.image_size):
+            raise ValueError(
+                f"Expected image spatial dims ({self.image_size}, {self.image_size}), "
+                f"got {tuple(imgs.shape[-2:])}."
+            )
+        # [N, C, H, W] -> [N, D, grid_h, grid_w] -> [N, n_patches, D]
+        x = self.proj(imgs).flatten(2).transpose(1, 2)
+        return self.norm(x)
+
+
 class DenseGraphAttention(nn.Module):
     """
     Dense Multi-Head Self-Attention over the entire fully-connected multimodal graph
@@ -175,17 +213,15 @@ class PatientGraphModel(nn.Module):
         initial_biases: Optional[Sequence[float]] = None,
         use_context: bool = True,
         use_image_features: bool = True,
-        backbone: str = "resnet",
         image_size: int = 512,
-        patch_size: Optional[int] = None,
+        patch_size: int = 32,
+        in_channels: int = 3,
         demo_corr_matrix: Optional[torch.Tensor] = None,
         label_corr_matrix: Optional[torch.Tensor] = None,
         ffn_mult: int = 2,
-        pretrained_backbone: bool = True,
     ) -> None:
         super().__init__()
 
-        self.backbone = backbone
         self.use_context = use_context
         self.use_image_features = use_image_features
         self.num_labels = num_labels
@@ -197,8 +233,13 @@ class PatientGraphModel(nn.Module):
         if not self.use_image_features and not self.has_context:
             raise ValueError("At least one active input modality (use_image_features or use_context with specs) is required.")
 
+        if self.use_image_features and image_size % patch_size != 0:
+            raise ValueError(
+                f"image_size ({image_size}) must be divisible by patch_size ({patch_size})."
+            )
+
         self.image_size = image_size
-        self.patch_size = (16 if backbone == "retfound" else 32) if patch_size is None else patch_size
+        self.patch_size = patch_size
         self.grid_h = self.image_size // self.patch_size
         self.grid_w = self.image_size // self.patch_size
         self.n_patches = self.grid_h * self.grid_w
@@ -241,51 +282,16 @@ class PatientGraphModel(nn.Module):
             label_corr = torch.eye(num_labels, dtype=torch.float32)
         self.register_buffer("label_corr_matrix", label_corr.view(1, 1, num_labels, num_labels))
 
-        # --- Vision Backbone & Stepped Patch Encoder ---
-        def build_stepped_encoder(in_dim: int, out_dim: int, drop_rate: float) -> nn.Sequential:
-            layers = []
-            curr_dim = in_dim
-            while curr_dim > out_dim * 2:
-                next_dim = curr_dim // 2
-                layers.extend([
-                    nn.Linear(curr_dim, next_dim),
-                    nn.LayerNorm(next_dim),
-                    nn.ReLU(),
-                    nn.Dropout(drop_rate),
-                ])
-                curr_dim = next_dim
-            layers.extend([
-                nn.Linear(curr_dim, out_dim),
-                nn.LayerNorm(out_dim),
-                nn.ReLU(),
-            ])
-            return nn.Sequential(*layers)
-
+        # --- Direct ViT-Style Patchification ---
         if self.use_image_features:
-            try:
-                import timm
-            except ImportError as exc:
-                raise SystemExit("Missing dependency: timm. Install it via 'pip install timm'") from exc
-
-            if self.backbone == "retfound":
-                self.cnn = timm.create_model(
-                    "hf_hub:bitfount/RETFound_MAE",
-                    pretrained=pretrained_backbone,
-                    dynamic_img_size=True,
-                )
-                for param in self.cnn.parameters():
-                    param.requires_grad = False
-                cnn_out_dim = 1024
-            elif self.backbone == "resnet":
-                self.cnn = timm.create_model("resnet50", pretrained=pretrained_backbone, num_classes=0)
-                cnn_out_dim = 2048
-            else:
-                raise ValueError("backbone must be 'retfound' or 'resnet'")
-
-            self.patch_encoder = build_stepped_encoder(cnn_out_dim, hidden_dim, dropout)
+            self.patch_embed: Optional[ViTPatchEmbed] = ViTPatchEmbed(
+                image_size=image_size,
+                patch_size=patch_size,
+                in_channels=in_channels,
+                hidden_dim=hidden_dim,
+            )
         else:
-            self.cnn = None
-            self.patch_encoder = None
+            self.patch_embed = None
 
         # --- Demographic Encoders ---
         self.cat_field_to_table: Dict[int, int] = {}
@@ -365,31 +371,6 @@ class PatientGraphModel(nn.Module):
         stacked = torch.stack(value_embs, dim=1)
         return base + stacked + self.type_bias["demographic"]
 
-    def _extract_patch_tokens(self, imgs: torch.Tensor) -> torch.Tensor:
-        if self.backbone == "retfound":
-            with torch.no_grad():
-                features = self.cnn.forward_features(imgs)
-            if features.dim() == 3:
-                expected_patches = (imgs.shape[2] // self.patch_size) * (imgs.shape[3] // self.patch_size)
-                if features.shape[1] > expected_patches:
-                    patch_features_seq = features[:, 1:, :]
-                else:
-                    patch_features_seq = features
-            else:
-                b, c, h, w = features.shape
-                patch_features_seq = features.permute(0, 2, 3, 1).reshape(b, h * w, c)
-        else:
-            features = self.cnn.forward_features(imgs)
-            b, c, h, w = features.shape
-            patch_features_seq = features.permute(0, 2, 3, 1).reshape(b, h * w, c)
-
-        if patch_features_seq.shape[1] != self.n_patches:
-            raise ValueError(
-                f"Expected {self.n_patches} patches per image (grid {self.grid_h}x{self.grid_w}), "
-                f"but backbone returned {patch_features_seq.shape[1]}."
-            )
-        return patch_features_seq
-
     def encode_patches(
         self, raw_images: torch.Tensor, image_mask: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
@@ -397,23 +378,20 @@ class PatientGraphModel(nn.Module):
             raw_images = raw_images.unsqueeze(1)
         b, m, c, h, w = raw_images.shape
 
-        # Filter out padded images before CNN so BatchNorm statistics stay clean
         if image_mask is not None and not image_mask.all():
             valid_imgs = raw_images[image_mask]
-            patch_seq = self._extract_patch_tokens(valid_imgs)
-            n_valid, n_p, cnn_dim = patch_seq.shape
-            encoded_valid = self.patch_encoder(patch_seq.reshape(-1, cnn_dim)) + self.type_bias["patch"]
-            encoded_valid = encoded_valid.view(n_valid, n_p, self.hidden_dim)
+            encoded_valid = self.patch_embed(valid_imgs) + self.type_bias["patch"]
 
             out = torch.zeros(
-                (b, m, n_p, self.hidden_dim), device=raw_images.device, dtype=encoded_valid.dtype
+                (b, m, self.n_patches, self.hidden_dim),
+                device=raw_images.device,
+                dtype=encoded_valid.dtype,
             )
             out[image_mask] = encoded_valid
-            return out.reshape(b, m * n_p, self.hidden_dim)
+            return out.reshape(b, m * self.n_patches, self.hidden_dim)
 
         flat_imgs = raw_images.reshape(b * m, c, h, w)
-        patch_seq = self._extract_patch_tokens(flat_imgs)
-        encoded = self.patch_encoder(patch_seq.reshape(-1, patch_seq.shape[-1])) + self.type_bias["patch"]
+        encoded = self.patch_embed(flat_imgs) + self.type_bias["patch"]
         return encoded.view(b, m * self.n_patches, self.hidden_dim)
 
     def forward(

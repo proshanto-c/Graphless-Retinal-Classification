@@ -265,9 +265,8 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
 
     # Architecture & Training Hyperparameters
-    p.add_argument("--backbone", type=str, choices=["retfound", "resnet"], default="resnet")
     p.add_argument("--image-size", type=int, default=512)
-    p.add_argument("--patch-size", type=int, default=None, help="Defaults to 16 for retfound, 32 for resnet")
+    p.add_argument("--patch-size", type=int, default=32, help="ViT patch size (default: 32).")
     p.add_argument("--connectivity", default="fc", help="Patch graph connectivity: 'fc' (recommended), 4, or 8.")
     p.add_argument("--epochs", type=int, default=150, help="Number of training epochs (default: 150).")
     p.add_argument("--batch-size", type=int, default=32, help="Effective batch size (default: 32).")
@@ -591,9 +590,6 @@ def print_final_summary(output_dir: Path) -> None:
 def main() -> None:
     args = parse_args()
 
-    if args.patch_size is None:
-        args.patch_size = 16 if args.backbone == "retfound" else 32
-
     if args.split_index >= args.split_total:
         raise ValueError(f"--split-index ({args.split_index}) must be strictly less than --split-total ({args.split_total})")
 
@@ -627,7 +623,7 @@ def main() -> None:
     print("===================================================================")
     print(" FINAL MODEL TRAINING (SINGLE-LABEL & MULTILABEL)")
     print("===================================================================")
-    print(f"Device: {device} | AMP: {amp_enabled} | Backbone: {args.backbone}")
+    print(f"Device: {device} | AMP: {amp_enabled} | Image Encoder: vit_patchify")
     print(f"Dataset root: {root}")
     print(f"Output root directory: {output_dir}")
     print(f"W&B Unified Project: {args.wandb_project}")
@@ -678,11 +674,8 @@ def main() -> None:
         if not args.skip_test:
             print(f"Warning: Held-out test manifest not found at {test_manifest_path}. Skipping test evaluation.\n")
 
-    # Image Transforms
-    if args.backbone == "resnet":
-        mean, std = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
-    else:
-        mean, std = [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]
+    # Image Transforms (ViT normalization)
+    mean, std = [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]
 
     train_transform = transforms.Compose([
         transforms.Resize((args.image_size, args.image_size)),
@@ -844,7 +837,7 @@ def main() -> None:
             print(f"[{run_id}] Already evaluated and complete on disk. Skipping (use --force to retrain or --re-evaluate to re-evaluate).\n")
             continue
 
-        # Initialize Full-Graph Dense SDPA Model
+        # Initialize Full-Graph Dense SDPA Model (Direct ViT Patchification)
         model = PatientGraphModel(
             num_labels=num_labels,
             demographic_specs=demo_specs,
@@ -855,7 +848,6 @@ def main() -> None:
             initial_biases=adaptive_biases,
             use_context=use_context,
             use_image_features=use_image_features,
-            backbone=args.backbone,
             image_size=args.image_size,
             patch_size=args.patch_size,
             demo_corr_matrix=train_dataset.demo_corr_matrix,
@@ -903,7 +895,7 @@ def main() -> None:
             "accum_steps": accum_steps,
             "seed": args.seed,
             "epochs": args.epochs,
-            "backbone": args.backbone,
+            "image_encoder": "vit_patchify",
             "image_size": args.image_size,
             "patch_size": args.patch_size,
             "connectivity": args.connectivity,

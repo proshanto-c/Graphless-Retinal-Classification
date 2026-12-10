@@ -94,14 +94,13 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--validation-manifest", type=str, default="image_validation_12.csv")
     
     p.add_argument("--output-dir", type=Path, default=None, help="Output directory for runs and checkpoints.")
-    p.add_argument("--backbone", type=str, choices=["retfound", "resnet"], default="resnet")
     p.add_argument("--image-size", type=int, default=512)
-    p.add_argument("--patch-size", type=int, default=None, help="Defaults to 16 for retfound, 32 for resnet")
+    p.add_argument("--patch-size", type=int, default=32, help="ViT patch size (default: 32).")
     p.add_argument("--connectivity", default="fc", help="Patch graph connectivity: 'fc' (dense SDPA with Gaussian bias, recommended), 4, or 8 (defaults to fc)")
     p.add_argument("--epochs", type=int, default=150)
     p.add_argument("--batch-size", type=int, default=32)
-    p.add_argument("--learning-rate", type=float, default=1e-4, help="Base GNN learning rate (default: 1e-4).")
-    p.add_argument("--cnn-learning-rate", type=float, default=1e-5, help="CNN backbone learning rate when split (default: 1e-5).")
+    p.add_argument("--learning-rate", type=float, default=1e-4, help="Base GNN/Attention learning rate (default: 1e-4).")
+    p.add_argument("--patch-learning-rate", "--cnn-learning-rate", dest="patch_learning_rate", type=float, default=1e-5, help="Patch projection learning rate when split (default: 1e-5).")
 
     # Target task / label toggles
     p.add_argument(
@@ -220,9 +219,6 @@ def generate_trial_configs(args: argparse.Namespace) -> List[Dict[str, Any]]:
 
 def main() -> None:
     args = parse_args()
-    
-    if args.patch_size is None:
-        args.patch_size = 16 if args.backbone == "retfound" else 32
 
     if args.split_index >= args.split_total:
         raise ValueError("--split-index must be strictly less than --split-total")
@@ -312,7 +308,7 @@ def main() -> None:
     print(f" HYPERPARAMETER TUNING: {short_name.upper()} Image-Only Model")
     print(f" Target Mode: {target_mode} | Labels ({len(label_columns)}): {label_columns}")
     print("===================================================================")
-    print(f"Device: {device} | AMP: {amp_enabled} | Backbone: {args.backbone}")
+    print(f"Device: {device} | AMP: {amp_enabled} | Image Encoder: vit_patchify")
     print(f"Dataset root: {root}")
     print(f"Output directory: {output_dir}\n")
 
@@ -328,11 +324,8 @@ def main() -> None:
     demo_columns = infer_demographic_columns(train_frame, None, label_columns)
     demo_specs = fit_demographic_specs(train_frame, demo_columns)
 
-    # Image Transforms
-    if args.backbone == "resnet":
-        mean, std = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
-    else:
-        mean, std = [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]
+    # Image Transforms (ViT normalization)
+    mean, std = [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]
 
     train_transform = transforms.Compose([
         transforms.Resize((args.image_size, args.image_size)),
@@ -455,7 +448,6 @@ def main() -> None:
             initial_biases=adaptive_biases,
             use_context=False,          # Image-Only model baseline
             use_image_features=True,    # Image features enabled
-            backbone=args.backbone,
             image_size=args.image_size,
             patch_size=args.patch_size,
             demo_corr_matrix=train_dataset.demo_corr_matrix,
@@ -471,17 +463,17 @@ def main() -> None:
         criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
 
         gnn_lr = args.learning_rate
-        cnn_lr = args.cnn_learning_rate
+        patch_lr = args.patch_learning_rate
 
-        if lr_strategy == "split" and getattr(model, "cnn", None) is not None and any(p.requires_grad for p in model.cnn.parameters()):
-            cnn_params = [p for p in model.cnn.parameters() if p.requires_grad]
-            cnn_param_ids = set(id(p) for p in cnn_params)
-            gnn_params = [p for p in model.parameters() if p.requires_grad and id(p) not in cnn_param_ids]
+        if lr_strategy == "split" and getattr(model, "patch_embed", None) is not None:
+            patch_params = [p for p in model.patch_embed.parameters() if p.requires_grad]
+            patch_param_ids = set(id(p) for p in patch_params)
+            attn_params = [p for p in model.parameters() if p.requires_grad and id(p) not in patch_param_ids]
             optimizer = torch.optim.AdamW([
-                {"params": gnn_params, "lr": gnn_lr, "name": "gnn"},
-                {"params": cnn_params, "lr": cnn_lr, "name": "cnn"},
+                {"params": attn_params, "lr": gnn_lr, "name": "attention"},
+                {"params": patch_params, "lr": patch_lr, "name": "patch_embed"},
             ])
-            print(f"=== Optimizer: SPLIT LR (GNN={gnn_lr}, CNN Backbone={cnn_lr}) ===")
+            print(f"=== Optimizer: SPLIT LR (Attention={gnn_lr}, PatchEmbed={patch_lr}) ===")
         else:
             trainable_params = [p for p in model.parameters() if p.requires_grad]
             optimizer = torch.optim.AdamW(trainable_params, lr=gnn_lr)
@@ -507,7 +499,7 @@ def main() -> None:
             "dropout": dropout,
             "lr_strategy": lr_strategy,
             "learning_rate": gnn_lr,
-            "cnn_learning_rate": cnn_lr if lr_strategy == "split" else gnn_lr,
+            "patch_learning_rate": patch_lr if lr_strategy == "split" else gnn_lr,
             "batch_size": args.batch_size,
             "micro_batch_size": micro_batch_size,
             "accum_steps": accum_steps,
@@ -515,7 +507,7 @@ def main() -> None:
             "demo_cols": demo_columns,
             "demo_specs": [ds.__dict__ for ds in demo_specs],
             "train_manifest": args.train_manifest,
-            "backbone": args.backbone,
+            "image_encoder": "vit_patchify",
             "image_size": args.image_size,
             "patch_size": args.patch_size,
             "connectivity": args.connectivity
@@ -587,11 +579,7 @@ def main() -> None:
             current_val_loss = val_res["loss"]
 
             raw_model = getattr(model, "_orig_mod", model)
-            cnn_has_trainable = getattr(raw_model, "cnn", None) is not None and any(p.requires_grad for p in raw_model.cnn.parameters())
-            if args.backbone == "retfound" and not cnn_has_trainable:
-                state_dict_to_save = {k: v for k, v in raw_model.state_dict().items() if not k.startswith("cnn.")}
-            else:
-                state_dict_to_save = raw_model.state_dict()
+            state_dict_to_save = raw_model.state_dict()
 
             checkpoint_data = {
                 "model_state_dict": state_dict_to_save,

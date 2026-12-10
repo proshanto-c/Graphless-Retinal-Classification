@@ -123,9 +123,8 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
 
     # Model & Architecture fixed parameters
-    p.add_argument("--backbone", type=str, choices=["retfound", "resnet"], default="resnet")
     p.add_argument("--image-size", type=int, default=512)
-    p.add_argument("--patch-size", type=int, default=None, help="Defaults to 16 for retfound, 32 for resnet")
+    p.add_argument("--patch-size", type=int, default=32, help="ViT patch size (default: 32).")
     p.add_argument("--connectivity", default="fc", help="Patch graph connectivity: 'fc' (recommended), 4, or 8.")
     p.add_argument("--epochs", type=int, default=150, help="Number of training epochs (default: 150).")
     p.add_argument("--batch-size", type=int, default=32, help="Effective batch size (default: 32).")
@@ -318,9 +317,6 @@ def print_overall_summary(output_dir: Path) -> None:
 def main() -> None:
     args = parse_args()
 
-    if args.patch_size is None:
-        args.patch_size = 16 if args.backbone == "retfound" else 32
-
     if args.split_index >= args.split_total:
         raise ValueError("--split-index must be strictly less than --split-total")
 
@@ -355,7 +351,7 @@ def main() -> None:
     print("===================================================================")
     print(" FINAL SWEEP: HEAD-TO-HEAD COMPARISON ON 5 REMAINING SINGLE LABELS")
     print("===================================================================")
-    print(f"Device: {device} | AMP: {amp_enabled} | Backbone: {args.backbone}")
+    print(f"Device: {device} | AMP: {amp_enabled} | Image Encoder: vit_patchify")
     print(f"Dataset root: {root}")
     print(f"Output root directory: {output_dir}")
     print(f"W&B Unified Project: {args.wandb_project}")
@@ -377,11 +373,8 @@ def main() -> None:
     train_frame, top_comorb = preprocess_comorbidities(train_frame, top_k=20)
     val_frame, _ = preprocess_comorbidities(val_frame, valid_comorb=top_comorb)
 
-    # Image Transforms
-    if args.backbone == "resnet":
-        mean, std = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
-    else:
-        mean, std = [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]
+    # Image Transforms (ViT normalization)
+    mean, std = [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]
 
     train_transform = transforms.Compose([
         transforms.Resize((args.image_size, args.image_size)),
@@ -514,7 +507,6 @@ def main() -> None:
             initial_biases=adaptive_biases,
             use_context=False,          # Strictly Image-Only
             use_image_features=True,
-            backbone=args.backbone,
             image_size=args.image_size,
             patch_size=args.patch_size,
             demo_corr_matrix=train_dataset.demo_corr_matrix,
@@ -555,7 +547,7 @@ def main() -> None:
             "accum_steps": accum_steps,
             "seed": args.seed,
             "epochs": args.epochs,
-            "backbone": args.backbone,
+            "image_encoder": "vit_patchify",
             "image_size": args.image_size,
             "patch_size": args.patch_size,
             "connectivity": args.connectivity,
