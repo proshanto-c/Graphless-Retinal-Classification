@@ -28,6 +28,7 @@ def graph_epoch(
     kd_alpha: float = 0.5,
     kd_temp: float = 2.0,
     kd_feat_weight: float = 0.2,
+    kd_patch_proj: Optional[nn.Module] = None,
 ) -> Dict[str, Any]:
     """
     Executes a single epoch (training or validation) for the Heterogeneous Graph Neural Network.
@@ -35,6 +36,8 @@ def graph_epoch(
     """
     is_training = optimizer is not None
     model.train(is_training)
+    if kd_patch_proj is not None:
+        kd_patch_proj.train(is_training)
     
     total_loss = 0.0
     total_examples = 0
@@ -62,31 +65,61 @@ def graph_epoch(
             # 1. Forward Pass using modular autocast context
             with autocast_context(amp_enabled):
                 if is_training and kd_teacher_cache is not None:
-                    logits, student_label_emb = model(batch, return_label_embeddings=True)
+                    kd_mode = kd_teacher_cache.get("mode", "checkpoint")
                     idx = batch["sample_idx"].cpu()
                     flipped = batch["is_flipped"].cpu()
-                    t_logits = torch.where(
-                        flipped.unsqueeze(-1),
-                        kd_teacher_cache["logits_flip"][idx],
-                        kd_teacher_cache["logits_orig"][idx],
-                    ).to(device, non_blocking=True).float()
-                    loss_hard = criterion(logits.float(), targets_tensor.view_as(logits).float())
-                    soft_targets = torch.sigmoid(t_logits / kd_temp)
-                    loss_kd_logit = (
-                        F.binary_cross_entropy_with_logits(logits.float() / kd_temp, soft_targets)
-                        * (kd_temp ** 2)
-                    )
-                    loss = (1.0 - kd_alpha) * loss_hard + kd_alpha * loss_kd_logit
-                    if kd_feat_weight > 0.0:
-                        t_emb = torch.where(
-                            flipped.view(-1, 1, 1),
-                            kd_teacher_cache["label_emb_flip"][idx],
-                            kd_teacher_cache["label_emb_orig"][idx],
+                    if kd_mode == "raw_features":
+                        if kd_patch_proj is None:
+                            raise ValueError("kd_patch_proj is required for raw_features KD mode.")
+                        logits, student_patches = model(batch, return_patch_tokens=True)
+                        loss_hard = criterion(logits.float(), targets_tensor.view_as(logits).float())
+                        t_global = torch.where(
+                            flipped.unsqueeze(-1),
+                            kd_teacher_cache["global_flip"][idx],
+                            kd_teacher_cache["global_orig"][idx],
                         ).to(device, non_blocking=True).float()
-                        loss_feat = (
-                            1.0 - F.cosine_similarity(student_label_emb.float(), t_emb, dim=-1)
-                        ).mean()
-                        loss = loss + kd_feat_weight * loss_feat
+                        t_spatial = torch.where(
+                            flipped.view(-1, 1, 1),
+                            kd_teacher_cache["spatial_flip"][idx],
+                            kd_teacher_cache["spatial_orig"][idx],
+                        ).to(device, non_blocking=True).float()
+                        s_patches = student_patches.float()
+                        s_global = s_patches.mean(dim=1)
+                        g_s = int(round(s_patches.shape[1] ** 0.5))
+                        g_t = int(kd_teacher_cache["spatial_grid"])
+                        s_spatial = F.adaptive_avg_pool2d(
+                            s_patches.transpose(1, 2).reshape(s_patches.shape[0], -1, g_s, g_s),
+                            (g_t, g_t),
+                        ).flatten(2).transpose(1, 2)
+                        s_global_proj = kd_patch_proj(s_global).float()
+                        s_spatial_proj = kd_patch_proj(s_spatial).float()
+                        loss_global = (1.0 - F.cosine_similarity(s_global_proj, t_global, dim=-1)).mean()
+                        loss_spatial = (1.0 - F.cosine_similarity(s_spatial_proj, t_spatial, dim=-1)).mean()
+                        loss = loss_hard + kd_feat_weight * 0.5 * (loss_global + loss_spatial)
+                    else:
+                        logits, student_label_emb = model(batch, return_label_embeddings=True)
+                        t_logits = torch.where(
+                            flipped.unsqueeze(-1),
+                            kd_teacher_cache["logits_flip"][idx],
+                            kd_teacher_cache["logits_orig"][idx],
+                        ).to(device, non_blocking=True).float()
+                        loss_hard = criterion(logits.float(), targets_tensor.view_as(logits).float())
+                        soft_targets = torch.sigmoid(t_logits / kd_temp)
+                        loss_kd_logit = (
+                            F.binary_cross_entropy_with_logits(logits.float() / kd_temp, soft_targets)
+                            * (kd_temp ** 2)
+                        )
+                        loss = (1.0 - kd_alpha) * loss_hard + kd_alpha * loss_kd_logit
+                        if kd_feat_weight > 0.0:
+                            t_emb = torch.where(
+                                flipped.view(-1, 1, 1),
+                                kd_teacher_cache["label_emb_flip"][idx],
+                                kd_teacher_cache["label_emb_orig"][idx],
+                            ).to(device, non_blocking=True).float()
+                            loss_feat = (
+                                1.0 - F.cosine_similarity(student_label_emb.float(), t_emb, dim=-1)
+                            ).mean()
+                            loss = loss + kd_feat_weight * loss_feat
                 else:
                     logits = model(batch)
                     # Reshape targets to match logits dynamically
@@ -103,7 +136,10 @@ def graph_epoch(
                     if (i + 1) % accum_steps == 0 or (i + 1) == len(loader):
                         if max_grad_norm is not None:
                             scaler.unscale_(optimizer)
-                            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                            clip_params = list(model.parameters()) + (
+                                list(kd_patch_proj.parameters()) if kd_patch_proj is not None else []
+                            )
+                            torch.nn.utils.clip_grad_norm_(clip_params, max_grad_norm)
                         scaler.step(optimizer)
                         scaler.update()
                         optimizer.zero_grad(set_to_none=True)
@@ -111,7 +147,10 @@ def graph_epoch(
                     loss_scaled.backward()
                     if (i + 1) % accum_steps == 0 or (i + 1) == len(loader):
                         if max_grad_norm is not None:
-                            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                            clip_params = list(model.parameters()) + (
+                                list(kd_patch_proj.parameters()) if kd_patch_proj is not None else []
+                            )
+                            torch.nn.utils.clip_grad_norm_(clip_params, max_grad_norm)
                         optimizer.step()
                         optimizer.zero_grad(set_to_none=True)
 

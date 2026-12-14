@@ -646,7 +646,8 @@ class PatientGraphModel(nn.Module):
         return_attention: bool = False,
         return_vit_attention: bool = False,
         return_label_embeddings: bool = False,
-    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Any]]:
+        return_patch_tokens: bool = False,
+    ) -> Union[torch.Tensor, Tuple[Any, ...]]:
         if "y" in batch:
             batch_size = batch["y"].shape[0]
             device = batch["y"].device
@@ -661,6 +662,7 @@ class PatientGraphModel(nn.Module):
         type_chunks = []
         n_patches_total = 0
         n_demo = 0
+        patch_x = None
         patch_gaussian_bias = None
         image_mask = None
         vit_attentions = None
@@ -750,7 +752,13 @@ class PatientGraphModel(nn.Module):
                 info["vit_attentions"] = vit_attentions
             if return_label_embeddings:
                 info["label_embeddings"] = label_out
+            if return_patch_tokens:
+                info["patch_tokens"] = patch_x
             return logits, info
+        if return_label_embeddings and return_patch_tokens:
+            return logits, label_out, patch_x
         if return_label_embeddings:
             return logits, label_out
+        if return_patch_tokens:
+            return logits, patch_x
         return logits

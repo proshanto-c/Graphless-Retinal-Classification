@@ -55,6 +55,7 @@ README.md
 # 7. Step 4: Final Training & Evaluation (All 24 Models Across 3 Seeds)
 !train_final_models.py
 !submit_final_models.sh
+!train_poc_multilabel.py
 
 # 8. Core Model Architecture & Shared Utilities
 !gnn/

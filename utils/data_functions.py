@@ -3,6 +3,31 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+
+class LetterboxSquareResize:
+    """Aspect-preserving resize to max_side=size followed by centered black padding to (size, size)."""
+
+    def __init__(self, size: int) -> None:
+        self.size = int(size)
+
+    def __call__(self, img):
+        from PIL import Image
+
+        w, h = img.size
+        if w == self.size and h == self.size:
+            return img
+        scale = self.size / float(max(w, h))
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+        resampling = getattr(Image, "Resampling", Image).BICUBIC
+        resized = img.resize((new_w, new_h), resampling)
+        if new_w == self.size and new_h == self.size:
+            return resized
+        canvas = Image.new("RGB", (self.size, self.size), (0, 0, 0))
+        offset = ((self.size - new_w) // 2, (self.size - new_h) // 2)
+        canvas.paste(resized, offset)
+        return canvas
+
 def calculate_positive_weights(targets: np.ndarray) -> torch.Tensor:
     """
     Calculates positive weights for BCEWithLogitsLoss to handle multilabel class imbalance.
