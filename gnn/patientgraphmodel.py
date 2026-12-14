@@ -1,6 +1,7 @@
 import math
+import os
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -16,10 +17,35 @@ class DemographicSpec:
     vocab: Optional[Dict[str, int]] = None
 
 
+def _sincos_1d(positions: torch.Tensor, dim: int) -> torch.Tensor:
+    """Computes 1D sinusoidal embeddings of shape [M, dim] for position vector [M]."""
+    half = dim // 2
+    if half > 0:
+        freq = 1.0 / (10000.0 ** (torch.arange(half, dtype=torch.float32) / half))
+        angles = positions.float().unsqueeze(1) * freq.unsqueeze(0)
+        emb = torch.cat([torch.sin(angles), torch.cos(angles)], dim=1)
+    else:
+        emb = torch.empty((positions.numel(), 0), dtype=torch.float32)
+    if emb.shape[1] < dim:
+        emb = F.pad(emb, (0, dim - emb.shape[1]))
+    return emb
+
+
+def _build_2d_sincos_pos_embed(grid_h: int, grid_w: int, hidden_dim: int) -> torch.Tensor:
+    """Builds 2D sinusoidal positional embeddings [1, grid_h * grid_w, hidden_dim] in row-major order."""
+    dim_h = hidden_dim // 2
+    dim_w = hidden_dim - dim_h
+    coords_y = torch.arange(grid_h).repeat_interleave(grid_w)
+    coords_x = torch.arange(grid_w).repeat(grid_h)
+    emb_y = _sincos_1d(coords_y, dim_h)
+    emb_x = _sincos_1d(coords_x, dim_w)
+    return torch.cat([emb_y, emb_x], dim=-1).unsqueeze(0)
+
+
 class ViTPatchEmbed(nn.Module):
     """
     Direct ViT-style non-overlapping patchification and linear projection
-    without positional embeddings.
+    with learnable 2D sinusoidal-initialized positional embeddings on patch tokens.
     """
 
     def __init__(
@@ -42,6 +68,7 @@ class ViTPatchEmbed(nn.Module):
 
         self.proj = nn.Conv2d(in_channels, hidden_dim, kernel_size=patch_size, stride=patch_size)
         self.norm = nn.LayerNorm(hidden_dim)
+        self.pos_embed = nn.Parameter(_build_2d_sincos_pos_embed(self.grid_h, self.grid_w, hidden_dim))
 
     def forward(self, imgs: torch.Tensor) -> torch.Tensor:
         if imgs.shape[-2:] != (self.image_size, self.image_size):
@@ -51,7 +78,185 @@ class ViTPatchEmbed(nn.Module):
             )
         # [N, C, H, W] -> [N, D, grid_h, grid_w] -> [N, n_patches, D]
         x = self.proj(imgs).flatten(2).transpose(1, 2)
-        return self.norm(x)
+        return self.norm(x) + self.pos_embed.to(dtype=x.dtype)
+
+
+class ConvStemPatchEmbed(nn.Module):
+    """
+    Lightweight convolutional stem (ViT_C / Xiao et al.) replacing a single large
+    non-overlapping linear patch projection with a stack of stride-2 3x3 convolutions
+    followed by a 1x1 projection, LayerNorm, and 2D sinusoidal positional embeddings.
+    """
+
+    def __init__(
+        self,
+        image_size: int = 512,
+        patch_size: int = 32,
+        in_channels: int = 3,
+        hidden_dim: int = 128,
+    ) -> None:
+        super().__init__()
+        if image_size % patch_size != 0:
+            raise ValueError(
+                f"image_size ({image_size}) must be divisible by patch_size ({patch_size})."
+            )
+        if patch_size < 2 or (patch_size & (patch_size - 1)) != 0:
+            raise ValueError(
+                f"ConvStemPatchEmbed requires patch_size to be a power of 2 >= 2, got {patch_size}."
+            )
+
+        self.image_size = image_size
+        self.patch_size = patch_size
+        self.grid_h = image_size // patch_size
+        self.grid_w = image_size // patch_size
+        self.n_patches = self.grid_h * self.grid_w
+
+        num_stages = int(math.log2(patch_size))
+        channels = [max(32, hidden_dim // (2 ** (num_stages - 1 - i))) for i in range(num_stages)]
+
+        layers = []
+        prev_ch = in_channels
+        for ch in channels:
+            layers.extend([
+                nn.Conv2d(prev_ch, ch, kernel_size=3, stride=2, padding=1, bias=False),
+                nn.BatchNorm2d(ch),
+                nn.GELU(),
+            ])
+            prev_ch = ch
+        layers.append(nn.Conv2d(prev_ch, hidden_dim, kernel_size=1, stride=1))
+
+        self.stem = nn.Sequential(*layers)
+        self.norm = nn.LayerNorm(hidden_dim)
+        self.pos_embed = nn.Parameter(_build_2d_sincos_pos_embed(self.grid_h, self.grid_w, hidden_dim))
+
+    def forward(self, imgs: torch.Tensor) -> torch.Tensor:
+        if imgs.shape[-2:] != (self.image_size, self.image_size):
+            raise ValueError(
+                f"Expected image spatial dims ({self.image_size}, {self.image_size}), "
+                f"got {tuple(imgs.shape[-2:])}."
+            )
+        # [N, C, H, W] -> [N, D, grid_h, grid_w] -> [N, n_patches, D]
+        x = self.stem(imgs).flatten(2).transpose(1, 2)
+        return self.norm(x) + self.pos_embed.to(dtype=x.dtype)
+
+
+class PretrainedViTPatchEmbed(nn.Module):
+    """
+    Pretrained pure-attention ViT patch encoder (e.g., RETFound_MAE or ViT-Small)
+    without any convolutional feature-extraction stages. Outputs projected patch
+    tokens plus layer-by-layer ViT self-attention extraction for end-to-end interpretability.
+    """
+
+    def __init__(
+        self,
+        image_size: int = 224,
+        patch_size: int = 16,
+        in_channels: int = 3,
+        hidden_dim: int = 512,
+        model_name: str = "hf-hub:bitfount/RETFound_MAE",
+        pretrained: bool = True,
+        freeze_backbone: bool = False,
+        grad_checkpointing: bool = False,
+    ) -> None:
+        super().__init__()
+        if patch_size != 16:
+            raise ValueError(f"PretrainedViTPatchEmbed requires patch_size == 16, got {patch_size}.")
+        if in_channels != 3:
+            raise ValueError(f"PretrainedViTPatchEmbed requires in_channels == 3, got {in_channels}.")
+        if image_size % patch_size != 0:
+            raise ValueError(
+                f"image_size ({image_size}) must be divisible by patch_size ({patch_size})."
+            )
+
+        import timm
+
+        self.image_size = image_size
+        self.patch_size = patch_size
+        self.grid_h = image_size // patch_size
+        self.grid_w = image_size // patch_size
+        self.n_patches = self.grid_h * self.grid_w
+        self.freeze_backbone = freeze_backbone
+
+        create_kwargs = dict(
+            pretrained=pretrained,
+            num_classes=0,
+            global_pool="",
+            img_size=image_size,
+            dynamic_img_size=True,
+        )
+        try:
+            self.backbone = timm.create_model(model_name, **create_kwargs)
+        except Exception as exc:
+            if not pretrained:
+                raise
+            prev_offline = os.environ.get("HF_HUB_OFFLINE")
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            try:
+                self.backbone = timm.create_model(model_name, **create_kwargs)
+            except Exception:
+                raise exc
+            finally:
+                if prev_offline is None:
+                    os.environ.pop("HF_HUB_OFFLINE", None)
+                else:
+                    os.environ["HF_HUB_OFFLINE"] = prev_offline
+
+        if grad_checkpointing and hasattr(self.backbone, "set_grad_checkpointing"):
+            self.backbone.set_grad_checkpointing(True)
+
+        if self.freeze_backbone:
+            for p in self.backbone.parameters():
+                p.requires_grad = False
+            self.backbone.eval()
+
+        self.proj = nn.Linear(self.backbone.embed_dim, hidden_dim)
+        self.norm = nn.LayerNorm(hidden_dim)
+
+    def train(self, mode: bool = True) -> "PretrainedViTPatchEmbed":
+        super().train(mode)
+        if self.freeze_backbone:
+            self.backbone.eval()
+        return self
+
+    def forward(self, imgs: torch.Tensor) -> torch.Tensor:
+        if imgs.shape[-2:] != (self.image_size, self.image_size):
+            raise ValueError(
+                f"Expected image spatial dims ({self.image_size}, {self.image_size}), "
+                f"got {tuple(imgs.shape[-2:])}."
+            )
+        if self.freeze_backbone:
+            with torch.no_grad():
+                feats = self.backbone.forward_features(imgs)
+        else:
+            feats = self.backbone.forward_features(imgs)
+        patch_tokens = feats[:, self.backbone.num_prefix_tokens :, :]
+        return self.norm(self.proj(patch_tokens))
+
+    def forward_with_attention(self, imgs: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        vit_attns: List[torch.Tensor] = []
+        handles = []
+        prev_fused = []
+        for block in self.backbone.blocks:
+            prev_fused.append(getattr(block.attn, "fused_attn", False))
+            if hasattr(block.attn, "fused_attn"):
+                block.attn.fused_attn = False
+            handles.append(
+                block.attn.attn_drop.register_forward_pre_hook(
+                    lambda _mod, inputs: vit_attns.append(inputs[0])
+                )
+            )
+        try:
+            patch_out = self.forward(imgs)
+        finally:
+            for h in handles:
+                h.remove()
+            for block, prev in zip(self.backbone.blocks, prev_fused):
+                if hasattr(block.attn, "fused_attn"):
+                    block.attn.fused_attn = prev
+        return patch_out, vit_attns
+
+
+RETFoundPatchEmbed = PretrainedViTPatchEmbed
 
 
 class DenseGraphAttention(nn.Module):
@@ -216,14 +421,21 @@ class PatientGraphModel(nn.Module):
         image_size: int = 512,
         patch_size: int = 32,
         in_channels: int = 3,
+        image_encoder: str = "conv_stem",
         demo_corr_matrix: Optional[torch.Tensor] = None,
         label_corr_matrix: Optional[torch.Tensor] = None,
         ffn_mult: int = 2,
+        pretrained_encoder: bool = True,
+        freeze_image_backbone: bool = False,
+        grad_checkpointing: bool = False,
+        retfound_model_name: str = "hf-hub:bitfount/RETFound_MAE",
+        vit_small_model_name: str = "vit_small_patch16_384.augreg_in21k_ft_in1k",
     ) -> None:
         super().__init__()
 
         self.use_context = use_context
         self.use_image_features = use_image_features
+        self.image_encoder = image_encoder
         self.num_labels = num_labels
         self.hidden_dim = hidden_dim
         self.demographic_specs = list(demographic_specs)
@@ -282,14 +494,48 @@ class PatientGraphModel(nn.Module):
             label_corr = torch.eye(num_labels, dtype=torch.float32)
         self.register_buffer("label_corr_matrix", label_corr.view(1, 1, num_labels, num_labels))
 
-        # --- Direct ViT-Style Patchification ---
+        # --- Patch Tokenizer (Conv Stem or Direct ViT Patchify) ---
         if self.use_image_features:
-            self.patch_embed: Optional[ViTPatchEmbed] = ViTPatchEmbed(
-                image_size=image_size,
-                patch_size=patch_size,
-                in_channels=in_channels,
-                hidden_dim=hidden_dim,
-            )
+            if image_encoder == "conv_stem":
+                self.patch_embed: Optional[nn.Module] = ConvStemPatchEmbed(
+                    image_size=image_size,
+                    patch_size=patch_size,
+                    in_channels=in_channels,
+                    hidden_dim=hidden_dim,
+                )
+            elif image_encoder == "vit_patchify":
+                self.patch_embed = ViTPatchEmbed(
+                    image_size=image_size,
+                    patch_size=patch_size,
+                    in_channels=in_channels,
+                    hidden_dim=hidden_dim,
+                )
+            elif image_encoder == "retfound_mae":
+                self.patch_embed = PretrainedViTPatchEmbed(
+                    image_size=image_size,
+                    patch_size=patch_size,
+                    in_channels=in_channels,
+                    hidden_dim=hidden_dim,
+                    model_name=retfound_model_name,
+                    pretrained=pretrained_encoder,
+                    freeze_backbone=freeze_image_backbone,
+                    grad_checkpointing=grad_checkpointing,
+                )
+            elif image_encoder == "vit_small_patch16":
+                self.patch_embed = PretrainedViTPatchEmbed(
+                    image_size=image_size,
+                    patch_size=patch_size,
+                    in_channels=in_channels,
+                    hidden_dim=hidden_dim,
+                    model_name=vit_small_model_name,
+                    pretrained=pretrained_encoder,
+                    freeze_backbone=freeze_image_backbone,
+                    grad_checkpointing=grad_checkpointing,
+                )
+            else:
+                raise ValueError(
+                    "image_encoder must be 'conv_stem', 'vit_patchify', 'retfound_mae', or 'vit_small_patch16'"
+                )
         else:
             self.patch_embed = None
 
@@ -395,8 +641,12 @@ class PatientGraphModel(nn.Module):
         return encoded.view(b, m * self.n_patches, self.hidden_dim)
 
     def forward(
-        self, batch: Dict[str, torch.Tensor], return_attention: bool = False
-    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
+        self,
+        batch: Dict[str, torch.Tensor],
+        return_attention: bool = False,
+        return_vit_attention: bool = False,
+        return_label_embeddings: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Any]]:
         if "y" in batch:
             batch_size = batch["y"].shape[0]
             device = batch["y"].device
@@ -413,6 +663,7 @@ class PatientGraphModel(nn.Module):
         n_demo = 0
         patch_gaussian_bias = None
         image_mask = None
+        vit_attentions = None
 
         if self.use_image_features:
             raw_images = batch["raw_images"]
@@ -420,7 +671,17 @@ class PatientGraphModel(nn.Module):
                 raw_images = raw_images.unsqueeze(1)
             m = raw_images.shape[1]
             image_mask = batch.get("image_mask")
-            patch_x = self.encode_patches(raw_images, image_mask=image_mask)
+            if (
+                return_attention
+                and return_vit_attention
+                and isinstance(self.patch_embed, PretrainedViTPatchEmbed)
+                and m == 1
+                and (image_mask is None or image_mask.all())
+            ):
+                patch_x, vit_attentions = self.patch_embed.forward_with_attention(raw_images[:, 0])
+                patch_x = patch_x + self.type_bias["patch"]
+            else:
+                patch_x = self.encode_patches(raw_images, image_mask=image_mask)
             n_patches_total = patch_x.shape[1]
             node_chunks.append(patch_x)
             type_chunks.append(
@@ -479,10 +740,17 @@ class PatientGraphModel(nn.Module):
         label_out = x[:, -self.num_labels:, :]
         logits = self.label_head(label_out).squeeze(-1) + self.output_bias
         if return_attention:
-            return logits, {
+            info: Dict[str, Any] = {
                 "attentions": attentions,
                 "n_patches": n_patches_total,
                 "n_demo": n_demo,
                 "n_labels": self.num_labels,
             }
+            if vit_attentions is not None:
+                info["vit_attentions"] = vit_attentions
+            if return_label_embeddings:
+                info["label_embeddings"] = label_out
+            return logits, info
+        if return_label_embeddings:
+            return logits, label_out
         return logits

@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import numpy as np
 from tqdm import tqdm
 from typing import Any, Dict, List, Optional
@@ -21,7 +22,12 @@ def graph_epoch(
     scaler: Any = None,
     desc: str = "Processing",
     threshold: float = 0.5,
-    accum_steps: int = 1
+    accum_steps: int = 1,
+    max_grad_norm: Optional[float] = None,
+    kd_teacher_cache: Optional[Dict[str, torch.Tensor]] = None,
+    kd_alpha: float = 0.5,
+    kd_temp: float = 2.0,
+    kd_feat_weight: float = 0.2,
 ) -> Dict[str, Any]:
     """
     Executes a single epoch (training or validation) for the Heterogeneous Graph Neural Network.
@@ -55,9 +61,36 @@ def graph_epoch(
         with torch.set_grad_enabled(is_training):
             # 1. Forward Pass using modular autocast context
             with autocast_context(amp_enabled):
-                logits = model(batch)
-                # Reshape targets to match logits dynamically
-                loss = criterion(logits, targets_tensor.view_as(logits).float())
+                if is_training and kd_teacher_cache is not None:
+                    logits, student_label_emb = model(batch, return_label_embeddings=True)
+                    idx = batch["sample_idx"].cpu()
+                    flipped = batch["is_flipped"].cpu()
+                    t_logits = torch.where(
+                        flipped.unsqueeze(-1),
+                        kd_teacher_cache["logits_flip"][idx],
+                        kd_teacher_cache["logits_orig"][idx],
+                    ).to(device, non_blocking=True).float()
+                    loss_hard = criterion(logits.float(), targets_tensor.view_as(logits).float())
+                    soft_targets = torch.sigmoid(t_logits / kd_temp)
+                    loss_kd_logit = (
+                        F.binary_cross_entropy_with_logits(logits.float() / kd_temp, soft_targets)
+                        * (kd_temp ** 2)
+                    )
+                    loss = (1.0 - kd_alpha) * loss_hard + kd_alpha * loss_kd_logit
+                    if kd_feat_weight > 0.0:
+                        t_emb = torch.where(
+                            flipped.view(-1, 1, 1),
+                            kd_teacher_cache["label_emb_flip"][idx],
+                            kd_teacher_cache["label_emb_orig"][idx],
+                        ).to(device, non_blocking=True).float()
+                        loss_feat = (
+                            1.0 - F.cosine_similarity(student_label_emb.float(), t_emb, dim=-1)
+                        ).mean()
+                        loss = loss + kd_feat_weight * loss_feat
+                else:
+                    logits = model(batch)
+                    # Reshape targets to match logits dynamically
+                    loss = criterion(logits, targets_tensor.view_as(logits).float())
                 if is_training and accum_steps > 1:
                     loss_scaled = loss / accum_steps
                 else:
@@ -68,12 +101,17 @@ def graph_epoch(
                 if scaler is not None and amp_enabled:
                     scaler.scale(loss_scaled).backward()
                     if (i + 1) % accum_steps == 0 or (i + 1) == len(loader):
+                        if max_grad_norm is not None:
+                            scaler.unscale_(optimizer)
+                            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
                         scaler.step(optimizer)
                         scaler.update()
                         optimizer.zero_grad(set_to_none=True)
                 else:
                     loss_scaled.backward()
                     if (i + 1) % accum_steps == 0 or (i + 1) == len(loader):
+                        if max_grad_norm is not None:
+                            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
                         optimizer.step()
                         optimizer.zero_grad(set_to_none=True)
 

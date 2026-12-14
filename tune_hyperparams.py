@@ -94,8 +94,9 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--validation-manifest", type=str, default="image_validation_12.csv")
     
     p.add_argument("--output-dir", type=Path, default=None, help="Output directory for runs and checkpoints.")
+    p.add_argument("--image-encoder", type=str, default="conv_stem", choices=["conv_stem", "vit_patchify"])
     p.add_argument("--image-size", type=int, default=512)
-    p.add_argument("--patch-size", type=int, default=32, help="ViT patch size (default: 32).")
+    p.add_argument("--patch-size", type=int, default=32, help="Patch stride (default: 32).")
     p.add_argument("--connectivity", default="fc", help="Patch graph connectivity: 'fc' (dense SDPA with Gaussian bias, recommended), 4, or 8 (defaults to fc)")
     p.add_argument("--epochs", type=int, default=150)
     p.add_argument("--batch-size", type=int, default=32)
@@ -308,7 +309,7 @@ def main() -> None:
     print(f" HYPERPARAMETER TUNING: {short_name.upper()} Image-Only Model")
     print(f" Target Mode: {target_mode} | Labels ({len(label_columns)}): {label_columns}")
     print("===================================================================")
-    print(f"Device: {device} | AMP: {amp_enabled} | Image Encoder: vit_patchify")
+    print(f"Device: {device} | AMP: {amp_enabled} | Image Encoder: {args.image_encoder}")
     print(f"Dataset root: {root}")
     print(f"Output directory: {output_dir}\n")
 
@@ -450,6 +451,7 @@ def main() -> None:
             use_image_features=True,    # Image features enabled
             image_size=args.image_size,
             patch_size=args.patch_size,
+            image_encoder=args.image_encoder,
             demo_corr_matrix=train_dataset.demo_corr_matrix,
             label_corr_matrix=train_dataset.label_corr_matrix,
         ).to(device)
@@ -507,7 +509,7 @@ def main() -> None:
             "demo_cols": demo_columns,
             "demo_specs": [ds.__dict__ for ds in demo_specs],
             "train_manifest": args.train_manifest,
-            "image_encoder": "vit_patchify",
+            "image_encoder": args.image_encoder,
             "image_size": args.image_size,
             "patch_size": args.patch_size,
             "connectivity": args.connectivity

@@ -123,8 +123,9 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
 
     # Model & Architecture fixed parameters
+    p.add_argument("--image-encoder", type=str, default="conv_stem", choices=["conv_stem", "vit_patchify"])
     p.add_argument("--image-size", type=int, default=512)
-    p.add_argument("--patch-size", type=int, default=32, help="ViT patch size (default: 32).")
+    p.add_argument("--patch-size", type=int, default=32, help="Patch stride (default: 32).")
     p.add_argument("--connectivity", default="fc", help="Patch graph connectivity: 'fc' (recommended), 4, or 8.")
     p.add_argument("--epochs", type=int, default=150, help="Number of training epochs (default: 150).")
     p.add_argument("--batch-size", type=int, default=32, help="Effective batch size (default: 32).")
@@ -351,7 +352,7 @@ def main() -> None:
     print("===================================================================")
     print(" FINAL SWEEP: HEAD-TO-HEAD COMPARISON ON 5 REMAINING SINGLE LABELS")
     print("===================================================================")
-    print(f"Device: {device} | AMP: {amp_enabled} | Image Encoder: vit_patchify")
+    print(f"Device: {device} | AMP: {amp_enabled} | Image Encoder: {args.image_encoder}")
     print(f"Dataset root: {root}")
     print(f"Output root directory: {output_dir}")
     print(f"W&B Unified Project: {args.wandb_project}")
@@ -509,6 +510,7 @@ def main() -> None:
             use_image_features=True,
             image_size=args.image_size,
             patch_size=args.patch_size,
+            image_encoder=args.image_encoder,
             demo_corr_matrix=train_dataset.demo_corr_matrix,
             label_corr_matrix=train_dataset.label_corr_matrix,
         ).to(device)
@@ -547,7 +549,7 @@ def main() -> None:
             "accum_steps": accum_steps,
             "seed": args.seed,
             "epochs": args.epochs,
-            "image_encoder": "vit_patchify",
+            "image_encoder": args.image_encoder,
             "image_size": args.image_size,
             "patch_size": args.patch_size,
             "connectivity": args.connectivity,

@@ -31,7 +31,7 @@ def collate_graph_batch(batch: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
             raw_images[i, :n_i] = item["raw_images"]
             image_mask[i, :n_i] = True
 
-    return {
+    collated = {
         "raw_images": raw_images,
         "image_mask": image_mask,
         "demo_field_idx": torch.stack([item["demo_field_idx"] for item in batch], dim=0),
@@ -41,6 +41,10 @@ def collate_graph_batch(batch: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
         "demo_missing": torch.stack([item["demo_missing"] for item in batch], dim=0),
         "y": torch.stack([item["y"] for item in batch], dim=0),
     }
+    if "sample_idx" in batch[0]:
+        collated["sample_idx"] = torch.tensor([int(item["sample_idx"]) for item in batch], dtype=torch.long)
+        collated["is_flipped"] = torch.tensor([bool(item["is_flipped"]) for item in batch], dtype=torch.bool)
+    return collated
 
 
 class BRSETGraphDataset(Dataset):
@@ -68,6 +72,8 @@ class BRSETGraphDataset(Dataset):
         label_corr_matrix: Optional[torch.Tensor] = None,
         demo_corr_matrix: Optional[torch.Tensor] = None,
         load_images: bool = True,
+        return_sample_meta: bool = False,
+        random_hflip: bool = False,
     ) -> None:
         if prediction_level not in ("image", "patient"):
             raise ValueError("prediction_level must be either 'image' or 'patient'")
@@ -87,6 +93,8 @@ class BRSETGraphDataset(Dataset):
         self.preset_label_corr = label_corr_matrix
         self.preset_demo_corr = demo_corr_matrix
         self.load_images = load_images
+        self.return_sample_meta = return_sample_meta
+        self.random_hflip = random_hflip
 
         self.image_size = image_size
         self.patch_size = patch_size
@@ -233,12 +241,15 @@ class BRSETGraphDataset(Dataset):
     def __getitem__(self, index: int) -> Dict[str, Any]:
         sample = self.samples[index]
         num_images = len(sample["image_paths"])
+        is_flipped = bool(self.random_hflip and (torch.rand(1).item() < 0.5))
 
         if self.load_images:
             image_tensors = []
             for path in sample["image_paths"]:
                 with Image.open(path) as img:
                     img = img.convert("RGB")
+                    if is_flipped:
+                        img = transforms.functional.hflip(img)
                     if self.transform:
                         img = self.transform(img)
                     if not isinstance(img, torch.Tensor):
@@ -248,7 +259,7 @@ class BRSETGraphDataset(Dataset):
         else:
             raw_images = torch.empty((num_images, 3, 1, 1), dtype=torch.float32)
 
-        return {
+        item = {
             "raw_images": raw_images,
             "num_images": num_images,
             "demo_field_idx": self.demo_field_idx,
@@ -258,3 +269,7 @@ class BRSETGraphDataset(Dataset):
             "demo_missing": sample["demo_missing"],
             "y": torch.tensor(sample["label_vector"], dtype=torch.float32),
         }
+        if self.return_sample_meta:
+            item["sample_idx"] = index
+            item["is_flipped"] = is_flipped
+        return item
