@@ -1,3 +1,4 @@
+import copy
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -10,6 +11,33 @@ from utils.util_functions import autocast_context
 # Assuming these are imported at the top of your train.py file
 # from util_functions import autocast_context
 # from metrics import evaluate_multilabel_predictions
+
+
+class ModelEMA:
+    """Exponential Moving Average of model parameters and buffers with step warmup."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.995) -> None:
+        self.decay = float(decay)
+        self.num_updates = 0
+        self.module = copy.deepcopy(model).eval()
+        for p in self.module.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        self.num_updates += 1
+        d = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+        src_params = dict(model.named_parameters())
+        for name, ema_p in self.module.named_parameters():
+            src_p = src_params[name]
+            if ema_p.dtype.is_floating_point:
+                ema_p.mul_(d).add_(src_p.detach(), alpha=1.0 - d)
+            else:
+                ema_p.copy_(src_p.detach())
+        src_bufs = dict(model.named_buffers())
+        for name, ema_b in self.module.named_buffers():
+            ema_b.copy_(src_bufs[name].detach())
+
 
 def graph_epoch(
     model: nn.Module,
@@ -29,6 +57,7 @@ def graph_epoch(
     kd_temp: float = 2.0,
     kd_feat_weight: float = 0.2,
     kd_patch_proj: Optional[nn.Module] = None,
+    model_ema: Optional[ModelEMA] = None,
 ) -> Dict[str, Any]:
     """
     Executes a single epoch (training or validation) for the Heterogeneous Graph Neural Network.
@@ -143,6 +172,8 @@ def graph_epoch(
                         scaler.step(optimizer)
                         scaler.update()
                         optimizer.zero_grad(set_to_none=True)
+                        if model_ema is not None:
+                            model_ema.update(getattr(model, "_orig_mod", model))
                 else:
                     loss_scaled.backward()
                     if (i + 1) % accum_steps == 0 or (i + 1) == len(loader):
@@ -153,6 +184,8 @@ def graph_epoch(
                             torch.nn.utils.clip_grad_norm_(clip_params, max_grad_norm)
                         optimizer.step()
                         optimizer.zero_grad(set_to_none=True)
+                        if model_ema is not None:
+                            model_ema.update(getattr(model, "_orig_mod", model))
 
         # 3. Batch Tracking
         bs = int(targets_tensor.size(0))

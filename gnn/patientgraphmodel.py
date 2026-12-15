@@ -157,6 +157,7 @@ class PretrainedViTPatchEmbed(nn.Module):
         pretrained: bool = True,
         freeze_backbone: bool = False,
         grad_checkpointing: bool = False,
+        drop_path_rate: float = 0.0,
     ) -> None:
         super().__init__()
         if patch_size != 16:
@@ -183,6 +184,7 @@ class PretrainedViTPatchEmbed(nn.Module):
             global_pool="",
             img_size=image_size,
             dynamic_img_size=True,
+            drop_path_rate=drop_path_rate,
         )
         try:
             self.backbone = timm.create_model(model_name, **create_kwargs)
@@ -428,6 +430,7 @@ class PatientGraphModel(nn.Module):
         pretrained_encoder: bool = True,
         freeze_image_backbone: bool = False,
         grad_checkpointing: bool = False,
+        drop_path_rate: float = 0.0,
         retfound_model_name: str = "hf-hub:bitfount/RETFound_MAE",
         vit_small_model_name: str = "vit_small_patch16_384.augreg_in21k_ft_in1k",
     ) -> None:
@@ -520,6 +523,7 @@ class PatientGraphModel(nn.Module):
                     pretrained=pretrained_encoder,
                     freeze_backbone=freeze_image_backbone,
                     grad_checkpointing=grad_checkpointing,
+                    drop_path_rate=drop_path_rate,
                 )
             elif image_encoder == "vit_small_patch16":
                 self.patch_embed = PretrainedViTPatchEmbed(
@@ -531,6 +535,7 @@ class PatientGraphModel(nn.Module):
                     pretrained=pretrained_encoder,
                     freeze_backbone=freeze_image_backbone,
                     grad_checkpointing=grad_checkpointing,
+                    drop_path_rate=drop_path_rate,
                 )
             else:
                 raise ValueError(

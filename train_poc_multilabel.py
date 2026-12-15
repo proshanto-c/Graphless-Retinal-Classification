@@ -50,7 +50,7 @@ from utils.feature_engineering import (
 )
 from utils.logger import finish_wandb_run, start_wandb_run
 from utils.metrics import evaluate_multilabel_predictions, find_optimal_thresholds
-from utils.train_functions import graph_epoch
+from utils.train_functions import ModelEMA, graph_epoch
 from utils.util_functions import (
     autocast_context,
     make_grad_scaler,
@@ -100,6 +100,10 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--freeze-backbone", action="store_true", help="Freeze pretrained ViT backbone weights.")
     p.add_argument("--grad-checkpointing", action="store_true", help="Enable gradient checkpointing in pretrained ViT backbone (auto-enabled for retfound_mae when image_size > 224 and vit_small_patch16 when image_size > 512).")
     p.add_argument("--aspect-preserve", action=argparse.BooleanOptionalAction, default=None, help="Preserve aspect ratio via centered black letterbox padding before resizing (auto-enabled when image_size > 512, disabled for <= 512 unless set).")
+    p.add_argument("--drop-path-rate", type=float, default=0.0, help="Stochastic depth DropPath rate for pretrained ViT backbones (e.g. 0.1).")
+    p.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay (e.g. 0.05 for stronger ViT regularization; 1D norms/biases/pos_embed are exempted).")
+    p.add_argument("--fundus-aug", action="store_true", help="Enable pixel-aligned fundus augmentations (ColorJitter, mild GaussianBlur, RandomErasing) compatible with cached spatial KD.")
+    p.add_argument("--ema-decay", type=float, default=0.0, help="Optional EMA decay for model weights (e.g. 0.995; 0 disables).")
     p.add_argument("--max-grad-norm", type=float, default=None, help="Optional gradient norm clip (defaults to 1.0 for pretrained ViT encoders, disabled otherwise).")
     p.add_argument("--num-layers", type=int, default=3)
     p.add_argument("--heads", type=int, default=2)
@@ -252,19 +256,13 @@ def build_or_load_teacher_cache(
     teacher.load_state_dict(ckpt["model_state_dict"], strict=True)
     teacher.eval()
 
-    orig_tf = transforms.Compose([
+    base_tf = transforms.Compose([
         transforms.Resize((t_img_size, t_img_size)),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=t_mean, std=t_std),
-    ])
-    flip_tf = transforms.Compose([
-        transforms.Resize((t_img_size, t_img_size)),
-        transforms.RandomHorizontalFlip(p=1.0),
         transforms.ToTensor(),
         transforms.Normalize(mean=t_mean, std=t_std),
     ])
 
-    def _collect(tf: Any, label: str) -> tuple[torch.Tensor, torch.Tensor]:
+    def _collect(always_flip: bool, label: str) -> tuple[torch.Tensor, torch.Tensor]:
         ds = BRSETGraphDataset(
             data=train_frame,
             image_dir=image_dir,
@@ -278,8 +276,9 @@ def build_or_load_teacher_cache(
             label_corr_matrix=label_corr_matrix,
             demo_corr_matrix=demo_corr_matrix,
             validate_paths=False,
-            transform=tf if t_use_img else None,
+            transform=base_tf if t_use_img else None,
             load_images=t_use_img,
+            always_hflip=always_flip,
         )
         loader = create_dataloader(
             dataset=ds,
@@ -304,8 +303,8 @@ def build_or_load_teacher_cache(
         print(f"    Collected teacher {label} targets ({len(ds)} samples).")
         return torch.cat(logits_chunks, dim=0), torch.cat(emb_chunks, dim=0)
 
-    logits_orig, emb_orig = _collect(orig_tf, "orig")
-    logits_flip, emb_flip = _collect(flip_tf, "flip")
+    logits_orig, emb_orig = _collect(False, "orig")
+    logits_flip, emb_flip = _collect(True, "flip")
 
     teacher_epoch = int(ckpt.get("epoch", -1))
     del teacher, ckpt
@@ -535,6 +534,13 @@ def main() -> None:
         image_dir = (root / "fundus_photos_512").resolve()
 
     lb_suffix = "_lb" if aspect_preserve else ""
+    has_reg = (
+        args.drop_path_rate > 0.0
+        or args.fundus_aug
+        or args.ema_decay > 0.0
+        or abs(args.weight_decay - 0.01) > 1e-12
+    )
+    reg_suffix = "_reg" if has_reg else ""
     if args.teacher_model is not None:
         kd_suffix = f"_kd_raw_{args.teacher_model}"
     elif args.teacher_checkpoint is not None:
@@ -542,9 +548,9 @@ def main() -> None:
     else:
         kd_suffix = ""
     default_run_dir = (
-        f"poc_multilabel_sdpa_{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}_{args.modality}_{args.seed}"
+        f"poc_multilabel_sdpa_{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}_{args.modality}_{args.seed}"
         if is_pretrained_vit
-        else f"poc_multilabel_sdpa_{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}_{args.modality}_{args.seed}"
+        else f"poc_multilabel_sdpa_{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}_{args.modality}_{args.seed}"
     )
     output_dir = (args.output_dir or (root / "runs" / default_run_dir)).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -559,6 +565,7 @@ def main() -> None:
     print("===================================================================")
     print(f"Modality: {args.modality} (use_image={use_image_features}, use_context={use_context})")
     print(f"Image Encoder: {args.image_encoder} | Image: {args.image_size}x{args.image_size} | Patch: {args.patch_size} | AspectPreserve: {aspect_preserve} | GradCkpt: {grad_checkpointing}")
+    print(f"Regularization: drop_path={args.drop_path_rate}, weight_decay={args.weight_decay}, fundus_aug={args.fundus_aug}, ema_decay={args.ema_decay}")
     print(f"Hyperparams: hidden_dim={args.hidden_dim}, dropout={args.dropout}, lr={args.lr}, layers={args.num_layers}, heads={args.heads}")
     print(f"Batch size: {args.batch_size} | Epochs={args.epochs} | AMP={amp_enabled}")
     print(f"Prepared dir: {prepared_dir}")
@@ -604,12 +611,19 @@ def main() -> None:
         else transforms.Resize((args.image_size, args.image_size))
     )
     train_transform_steps = [resize_tf]
-    if not use_kd:
-        train_transform_steps.append(transforms.RandomHorizontalFlip())
+    if args.fundus_aug:
+        train_transform_steps.extend([
+            transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.15, hue=0.02),
+            transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0))], p=0.2),
+        ])
     train_transform_steps.extend([
         transforms.ToTensor(),
         transforms.Normalize(mean=mean, std=std),
     ])
+    if args.fundus_aug:
+        train_transform_steps.append(
+            transforms.RandomErasing(p=0.25, scale=(0.02, 0.12), ratio=(0.3, 3.3), value=0.0)
+        )
     train_transform = transforms.Compose(train_transform_steps)
     val_transform = transforms.Compose([
         resize_tf,
@@ -634,7 +648,7 @@ def main() -> None:
         validate_paths=False,
         transform=train_transform if use_image_features else None,
         return_sample_meta=use_kd,
-        random_hflip=bool(use_kd and use_image_features),
+        random_hflip=bool(use_image_features),
         **dataset_kwargs,
     )
     val_dataset = BRSETGraphDataset(
@@ -769,6 +783,7 @@ def main() -> None:
         pretrained_encoder=(not args.eval_only),
         freeze_image_backbone=args.freeze_backbone,
         grad_checkpointing=grad_checkpointing,
+        drop_path_rate=args.drop_path_rate,
     ).to(device)
 
     if args.compile and os.name != "nt":
@@ -796,26 +811,60 @@ def main() -> None:
     criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     default_bb_mult = 0.1 if args.image_encoder == "retfound_mae" else 0.3
     backbone_lr = args.backbone_lr if args.backbone_lr is not None else (args.lr * default_bb_mult)
+    no_decay_tokens = ("pos_embed", "cls_token", "output_bias", "type_bias", "label_token", "edge_type_bias")
+
+    def _is_no_decay(name: str, param: torch.Tensor) -> bool:
+        return param.ndim <= 1 or name.endswith(".bias") or any(tok in name for tok in no_decay_tokens)
+
+    backbone_lr_group_idx = None
     if is_pretrained_vit and use_image_features and not args.freeze_backbone:
-        backbone_params = [
-            p for p in raw_model.patch_embed.backbone.parameters() if p.requires_grad
-        ]
-        backbone_ids = {id(p) for p in backbone_params}
-        head_graph_params = [
-            p for p in raw_model.parameters() if p.requires_grad and id(p) not in backbone_ids
-        ]
+        backbone_ids = {id(p) for p in raw_model.patch_embed.backbone.parameters()}
+        head_decay, head_no_decay = [], []
+        bb_decay, bb_no_decay = [], []
+        for name, p in raw_model.named_parameters():
+            if not p.requires_grad:
+                continue
+            target_pair = (bb_decay, bb_no_decay) if id(p) in backbone_ids else (head_decay, head_no_decay)
+            (target_pair[1] if _is_no_decay(name, p) else target_pair[0]).append(p)
         if kd_patch_proj is not None:
-            head_graph_params.extend(list(kd_patch_proj.parameters()))
-        param_groups = [
-            {"params": head_graph_params, "lr": args.lr},
-            {"params": backbone_params, "lr": backbone_lr},
-        ]
-        print(f"Optimizer: AdamW differential LR (graph/head={args.lr:.2e}, backbone={backbone_lr:.2e}, max_grad_norm={max_grad_norm}, schedule={lr_schedule}, warmup={warmup_epochs})")
+            for name, p in kd_patch_proj.named_parameters():
+                if not p.requires_grad:
+                    continue
+                (head_no_decay if _is_no_decay(name, p) else head_decay).append(p)
+        param_groups = []
+        if head_decay:
+            param_groups.append({"params": head_decay, "lr": args.lr, "weight_decay": args.weight_decay})
+        if head_no_decay:
+            param_groups.append({"params": head_no_decay, "lr": args.lr, "weight_decay": 0.0})
+        if bb_decay:
+            backbone_lr_group_idx = len(param_groups)
+            param_groups.append({"params": bb_decay, "lr": backbone_lr, "weight_decay": args.weight_decay})
+        if bb_no_decay:
+            if backbone_lr_group_idx is None:
+                backbone_lr_group_idx = len(param_groups)
+            param_groups.append({"params": bb_no_decay, "lr": backbone_lr, "weight_decay": 0.0})
+        print(
+            f"Optimizer: AdamW differential LR (graph/head={args.lr:.2e}, backbone={backbone_lr:.2e}, "
+            f"weight_decay={args.weight_decay}, max_grad_norm={max_grad_norm}, schedule={lr_schedule}, warmup={warmup_epochs})"
+        )
     else:
-        param_groups = [p for p in model.parameters() if p.requires_grad]
+        decay_params, no_decay_params = [], []
+        for name, p in raw_model.named_parameters():
+            if not p.requires_grad:
+                continue
+            (no_decay_params if _is_no_decay(name, p) else decay_params).append(p)
         if kd_patch_proj is not None:
-            param_groups.extend(list(kd_patch_proj.parameters()))
+            for name, p in kd_patch_proj.named_parameters():
+                if not p.requires_grad:
+                    continue
+                (no_decay_params if _is_no_decay(name, p) else decay_params).append(p)
+        param_groups = []
+        if decay_params:
+            param_groups.append({"params": decay_params, "lr": args.lr, "weight_decay": args.weight_decay})
+        if no_decay_params:
+            param_groups.append({"params": no_decay_params, "lr": args.lr, "weight_decay": 0.0})
     optimizer = torch.optim.AdamW(param_groups, lr=args.lr)
+    model_ema = ModelEMA(raw_model, decay=args.ema_decay) if (args.ema_decay > 0.0 and not args.eval_only) else None
     scaler = make_grad_scaler(amp_enabled)
     warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
         optimizer, start_factor=0.01, end_factor=1.0, total_iters=warmup_epochs
@@ -854,6 +903,10 @@ def main() -> None:
         "early_stopping_patience": args.early_stopping_patience,
         "freeze_backbone": bool(args.freeze_backbone),
         "grad_checkpointing": grad_checkpointing,
+        "drop_path_rate": args.drop_path_rate,
+        "weight_decay": args.weight_decay,
+        "fundus_aug": bool(args.fundus_aug),
+        "ema_decay": args.ema_decay,
         "max_grad_norm": max_grad_norm,
         "teacher_checkpoint": str(args.teacher_checkpoint) if args.teacher_checkpoint is not None else None,
         "teacher_model": args.teacher_model,
@@ -882,9 +935,9 @@ def main() -> None:
     write_json(output_dir / "run_config.json", run_config)
 
     default_wandb_name = (
-        f"poc_multilabel_{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}_{args.modality}_seed{args.seed}"
+        f"poc_multilabel_{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}_{args.modality}_seed{args.seed}"
         if is_pretrained_vit
-        else f"poc_multilabel_{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}_{args.modality}_seed{args.seed}"
+        else f"poc_multilabel_{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}_{args.modality}_seed{args.seed}"
     )
     wandb_run_name = args.wandb_run_name or default_wandb_name
     wandb_run = start_wandb_run(
@@ -930,11 +983,13 @@ def main() -> None:
                 kd_temp=args.kd_temp,
                 kd_feat_weight=kd_feat_weight,
                 kd_patch_proj=kd_patch_proj,
+                model_ema=model_ema,
             )
             scheduler.step()
 
+            eval_model = model_ema.module if model_ema is not None else model
             val_res = graph_epoch(
-                model=model,
+                model=eval_model,
                 loader=val_loader,
                 criterion=criterion,
                 device=device,
@@ -963,10 +1018,11 @@ def main() -> None:
                 best_macro_auprc = val_auprc
                 best_epoch = epoch
                 epochs_without_improvement = 0
+                best_state = (model_ema.module if model_ema is not None else raw_model).state_dict()
                 torch.save(
                     {
                         "epoch": epoch,
-                        "model_state_dict": raw_model.state_dict(),
+                        "model_state_dict": best_state,
                         "val_loss": float(val_res["loss"]),
                         "macro_auprc": val_auprc,
                         "macro_auroc": val_auroc,
@@ -1014,8 +1070,8 @@ def main() -> None:
                     "val/balanced_accuracy": val_bal_acc,
                     "lr": lr_now,
                 }
-                if len(optimizer.param_groups) > 1:
-                    log_dict["train/lr_backbone"] = float(optimizer.param_groups[1]["lr"])
+                if backbone_lr_group_idx is not None:
+                    log_dict["train/lr_backbone"] = float(optimizer.param_groups[backbone_lr_group_idx]["lr"])
                 for _, row in val_res["metrics_frame"].iterrows():
                     lbl_name = row["label"]
                     log_dict[f"val_label_auprc/{lbl_name}"] = float(row["auprc"])

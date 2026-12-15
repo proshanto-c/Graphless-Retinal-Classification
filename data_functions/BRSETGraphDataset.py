@@ -74,6 +74,7 @@ class BRSETGraphDataset(Dataset):
         load_images: bool = True,
         return_sample_meta: bool = False,
         random_hflip: bool = False,
+        always_hflip: bool = False,
     ) -> None:
         if prediction_level not in ("image", "patient"):
             raise ValueError("prediction_level must be either 'image' or 'patient'")
@@ -95,6 +96,15 @@ class BRSETGraphDataset(Dataset):
         self.load_images = load_images
         self.return_sample_meta = return_sample_meta
         self.random_hflip = random_hflip
+        self.always_hflip = always_hflip
+
+        self._exam_eye_idx: Optional[int] = None
+        self._exam_eye_spec: Optional[Any] = None
+        for idx_spec, spec in enumerate(self.demo_specs):
+            if getattr(spec, "name", None) == "exam_eye":
+                self._exam_eye_idx = idx_spec
+                self._exam_eye_spec = spec
+                break
 
         self.image_size = image_size
         self.patch_size = patch_size
@@ -241,7 +251,7 @@ class BRSETGraphDataset(Dataset):
     def __getitem__(self, index: int) -> Dict[str, Any]:
         sample = self.samples[index]
         num_images = len(sample["image_paths"])
-        is_flipped = bool(self.random_hflip and (torch.rand(1).item() < 0.5))
+        is_flipped = bool(self.always_hflip or (self.random_hflip and (torch.rand(1).item() < 0.5)))
 
         if self.load_images:
             image_tensors = []
@@ -259,14 +269,34 @@ class BRSETGraphDataset(Dataset):
         else:
             raw_images = torch.empty((num_images, 3, 1, 1), dtype=torch.float32)
 
+        demo_num_value = sample["demo_num_value"]
+        demo_cat_value = sample["demo_cat_value"]
+        demo_missing = sample["demo_missing"]
+        if is_flipped and self._exam_eye_idx is not None and float(demo_missing[self._exam_eye_idx, 0].item()) < 0.5:
+            eye_i = self._exam_eye_idx
+            spec = self._exam_eye_spec
+            if spec.kind == "numeric":
+                demo_num_value = demo_num_value.clone()
+                demo_num_value[eye_i, 0] = (
+                    (3.0 - 2.0 * float(spec.mean)) / float(spec.std)
+                ) - demo_num_value[eye_i, 0]
+            else:
+                vocab = getattr(spec, "vocab", None) or {}
+                id1, id2 = vocab.get("1"), vocab.get("2")
+                if id1 is not None and id2 is not None:
+                    cur_id = int(demo_cat_value[eye_i].item())
+                    if cur_id in (id1, id2):
+                        demo_cat_value = demo_cat_value.clone()
+                        demo_cat_value[eye_i] = id2 if cur_id == id1 else id1
+
         item = {
             "raw_images": raw_images,
             "num_images": num_images,
             "demo_field_idx": self.demo_field_idx,
             "demo_kind": self.demo_kind,
-            "demo_num_value": sample["demo_num_value"],
-            "demo_cat_value": sample["demo_cat_value"],
-            "demo_missing": sample["demo_missing"],
+            "demo_num_value": demo_num_value,
+            "demo_cat_value": demo_cat_value,
+            "demo_missing": demo_missing,
             "y": torch.tensor(sample["label_vector"], dtype=torch.float32),
         }
         if self.return_sample_meta:
