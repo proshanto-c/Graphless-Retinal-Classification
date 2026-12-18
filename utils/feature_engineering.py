@@ -29,13 +29,36 @@ def infer_demographic_columns(
         return candidates
     raise ValueError("No demographic columns found.")
 
+EXPLICIT_CATEGORICAL_COLUMNS = {"patient_sex", "sex", "exam_eye", "insuline"}
+
+
+def canonical_categorical_token(val: object) -> str:
+    """Normalize categorical values so ints, whole floats, and strings match cleanly."""
+    if val is None or pd.isna(val):
+        return "__UNK__"
+    if isinstance(val, bool):
+        return str(val).lower()
+    if isinstance(val, float) and val.is_integer():
+        return str(int(val))
+    s = str(val).strip()
+    if not s or s.lower() in {"nan", "none", "<na>", "nat"}:
+        return "__UNK__"
+    if s.endswith(".0") and s[:-2].lstrip("+-").isdigit():
+        return s[:-2]
+    return s
+
+
 def fit_demographic_specs(frame: pd.DataFrame, demographic_columns: Sequence[str]) -> List[DemographicSpec]:
     specs: List[DemographicSpec] = []
     for col in demographic_columns:
         series = frame[col]
+        col_lower = col.lower()
         numeric_mask = pd.to_numeric(series, errors="coerce").notna()
-        is_numeric = numeric_mask.mean() >= 0.8 or any(h in col.lower() for h in NUMERIC_HINTS)
-        
+        is_explicit_cat = col_lower in EXPLICIT_CATEGORICAL_COLUMNS
+        is_numeric = (not is_explicit_cat) and (
+            numeric_mask.mean() >= 0.8 or any(h in col_lower for h in NUMERIC_HINTS)
+        )
+
         if is_numeric:
             numeric = pd.to_numeric(series, errors="coerce")
             mean = float(numeric.mean()) if numeric.notna().any() else 0.0
@@ -43,8 +66,10 @@ def fit_demographic_specs(frame: pd.DataFrame, demographic_columns: Sequence[str
             specs.append(DemographicSpec(name=col, kind="numeric", mean=mean, std=max(std, 1e-6)))
         else:
             vocab = {"__UNK__": 0}
-            values = [str(v) for v in series.dropna().astype(str).unique().tolist()]
-            for i, v in enumerate(sorted(values), start=1):
+            values = sorted(
+                {canonical_categorical_token(v) for v in series.dropna().tolist()} - {"__UNK__"}
+            )
+            for i, v in enumerate(values, start=1):
                 vocab[v] = i
             specs.append(DemographicSpec(name=col, kind="categorical", vocab=vocab))
     return specs

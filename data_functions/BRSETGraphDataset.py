@@ -8,6 +8,8 @@ from PIL import Image
 from torch.utils.data import Dataset
 from torchvision import transforms
 
+from utils.feature_engineering import canonical_categorical_token
+
 
 def collate_graph_batch(batch: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
     """
@@ -155,18 +157,65 @@ class BRSETGraphDataset(Dataset):
             demo_names = [s.name for s in self.demo_specs]
             if len(demo_names) == 0:
                 demo_corr = np.empty((0, 0), dtype=np.float32)
-            elif len(demo_names) > 1:
-                demo_df = ref_df[demo_names].copy()
-                for s in self.demo_specs:
-                    if s.kind == "categorical":
-                        demo_df[s.name] = demo_df[s.name].astype("category").cat.codes
-                    else:
-                        if demo_df[s.name].dtype == object:
-                            demo_df[s.name] = demo_df[s.name].str.replace(",", ".", regex=False)
-                        demo_df[s.name] = pd.to_numeric(demo_df[s.name], errors="coerce")
-                demo_corr = demo_df.corr(method="pearson").fillna(0.0).values
+            elif len(demo_names) == 1:
+                demo_corr = np.array([[1.0]], dtype=np.float32)
             else:
-                demo_corr = np.array([[1.0]])
+                parsed_cols: List[tuple[str, np.ndarray]] = []
+                for s in self.demo_specs:
+                    col_series = ref_df[s.name]
+                    if s.kind == "categorical":
+                        cat_arr = col_series.map(canonical_categorical_token).to_numpy(dtype=object)
+                        parsed_cols.append(("categorical", cat_arr))
+                    else:
+                        if col_series.dtype == object or pd.api.types.is_string_dtype(col_series):
+                            col_series = col_series.astype(str).str.replace(",", ".", regex=False)
+                        num_arr = pd.to_numeric(col_series, errors="coerce").to_numpy(dtype=np.float64)
+                        parsed_cols.append(("numeric", num_arr))
+
+                n_demo = len(demo_names)
+                demo_corr = np.eye(n_demo, dtype=np.float32)
+                for i in range(n_demo):
+                    kind_i, arr_i = parsed_cols[i]
+                    for j in range(i + 1, n_demo):
+                        kind_j, arr_j = parsed_cols[j]
+                        assoc = 0.0
+                        if kind_i == "numeric" and kind_j == "numeric":
+                            valid = np.isfinite(arr_i) & np.isfinite(arr_j)
+                            if int(valid.sum()) >= 2:
+                                xi = arr_i[valid] - arr_i[valid].mean()
+                                xj = arr_j[valid] - arr_j[valid].mean()
+                                denom = float(np.sqrt(np.sum(xi * xi) * np.sum(xj * xj)))
+                                if denom > 1e-12:
+                                    assoc = float(np.clip(np.sum(xi * xj) / denom, -1.0, 1.0))
+                        elif kind_i == "categorical" and kind_j == "categorical":
+                            valid = (arr_i != "__UNK__") & (arr_j != "__UNK__")
+                            if int(valid.sum()) >= 2:
+                                ct = pd.crosstab(arr_i[valid], arr_j[valid])
+                                if ct.shape[0] > 1 and ct.shape[1] > 1:
+                                    obs = ct.to_numpy(dtype=np.float64)
+                                    n_obs = float(obs.sum())
+                                    expected = (obs.sum(axis=1, keepdims=True) @ obs.sum(axis=0, keepdims=True)) / n_obs
+                                    with np.errstate(divide="ignore", invalid="ignore"):
+                                        chi2 = float(np.sum(np.where(expected > 0.0, ((obs - expected) ** 2) / expected, 0.0)))
+                                    k_min = min(obs.shape[0] - 1, obs.shape[1] - 1)
+                                    if k_min > 0 and n_obs > 0.0:
+                                        assoc = float(np.clip(np.sqrt(max(0.0, chi2 / (n_obs * k_min))), 0.0, 1.0))
+                        else:
+                            cat_arr = arr_i if kind_i == "categorical" else arr_j
+                            num_arr = arr_j if kind_i == "categorical" else arr_i
+                            valid = (cat_arr != "__UNK__") & np.isfinite(num_arr)
+                            if int(valid.sum()) >= 2:
+                                y = num_arr[valid]
+                                ss_total = float(np.sum((y - y.mean()) ** 2))
+                                if ss_total > 1e-12:
+                                    grouped = pd.Series(y).groupby(cat_arr[valid])
+                                    if grouped.ngroups > 1:
+                                        counts = grouped.size().to_numpy(dtype=np.float64)
+                                        means = grouped.mean().to_numpy(dtype=np.float64)
+                                        ss_between = float(np.sum(counts * ((means - y.mean()) ** 2)))
+                                        assoc = float(np.clip(np.sqrt(max(0.0, ss_between / ss_total)), 0.0, 1.0))
+                        demo_corr[i, j] = assoc
+                        demo_corr[j, i] = assoc
             self.demo_corr_matrix = torch.tensor(demo_corr, dtype=torch.float32)
 
     def _encode_sample_demographics(self, demo_dict: Dict[str, Any]) -> Dict[str, torch.Tensor]:
@@ -186,7 +235,7 @@ class BRSETGraphDataset(Dataset):
                 else:
                     num_value[i, 0] = (float(num) - spec.mean) / spec.std
             else:
-                token = "__UNK__" if value is None or pd.isna(value) else str(value)
+                token = canonical_categorical_token(value)
                 cat_value[i] = spec.vocab.get(token, 0) if spec.vocab else 0
                 if token == "__UNK__":
                     missing[i, 0] = 1.0

@@ -71,6 +71,7 @@ def graph_epoch(
     total_loss = 0.0
     total_examples = 0
     all_targets = []
+    all_logits = []
     all_probs = []
 
     # Wrap the loader in a progress bar
@@ -196,29 +197,32 @@ def graph_epoch(
         pbar.set_postfix({"loss": f"{current_loss:.4f}"})
         
         all_targets.append(targets_tensor.detach().cpu().numpy())
+        all_logits.append(logits.detach().cpu().numpy())
         all_probs.append(torch.sigmoid(logits).detach().cpu().numpy())
 
     # 4. Aggregation
     targets = np.concatenate(all_targets, axis=0)
+    raw_logits = np.concatenate(all_logits, axis=0)
     probabilities = np.concatenate(all_probs, axis=0)
-    
+
     # Ensure 2D shapes for metrics calculation
     if targets.ndim == 1 and probabilities.ndim > 1:
         targets = targets.reshape(-1, probabilities.shape[1])
-        
+
     # 5. Metric Evaluation via modular metrics.py
     metrics_frame, summary, _ = evaluate_multilabel_predictions(
-        targets=targets, 
-        probabilities=probabilities, 
-        label_names=label_columns, 
-        thresholds=threshold
+        targets=targets,
+        probabilities=probabilities,
+        label_names=label_columns,
+        thresholds=threshold,
     )
-    
+
     return {
         "loss": total_loss / max(total_examples, 1),
         "metrics_frame": metrics_frame,
         "summary": summary,
         "targets": targets,
+        "logits": raw_logits,
         "probabilities": probabilities,
     }
 
@@ -243,6 +247,7 @@ def image_epoch(
     total_loss = 0.0
     total_examples = 0
     all_targets = []
+    all_logits = []
     all_probs = []
 
     # Wrap the loader in a progress bar

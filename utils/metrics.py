@@ -4,6 +4,8 @@ from typing import Dict, List, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
+from scipy.special import expit
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
@@ -14,6 +16,78 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
+
+
+def compute_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 15) -> float:
+    """Computes Expected Calibration Error over equal-width probability bins."""
+    yt = np.asarray(y_true, dtype=np.float64).ravel()
+    yp = np.clip(np.asarray(y_prob, dtype=np.float64).ravel(), 0.0, 1.0)
+    n = yt.size
+    if n == 0:
+        return math.nan
+    bin_edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    for b_idx in range(n_bins):
+        lo, hi = bin_edges[b_idx], bin_edges[b_idx + 1]
+        if b_idx == n_bins - 1:
+            mask = (yp >= lo) & (yp <= hi)
+        else:
+            mask = (yp >= lo) & (yp < hi)
+        cnt = int(mask.sum())
+        if cnt > 0:
+            ece += (cnt / n) * abs(float(yt[mask].mean()) - float(yp[mask].mean()))
+    return float(ece)
+
+
+def compute_brier(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    """Computes mean squared probability error (Brier score)."""
+    yt = np.asarray(y_true, dtype=np.float64).ravel()
+    yp = np.asarray(y_prob, dtype=np.float64).ravel()
+    if yt.size == 0:
+        return math.nan
+    return float(np.mean((yp - yt) ** 2))
+
+
+def fit_temperature_scaling(logits: np.ndarray, targets: np.ndarray) -> np.ndarray:
+    """Fits per-label post-hoc temperature T_c > 0 on validation logits by minimizing BCE NLL."""
+    logits_arr = np.asarray(logits, dtype=np.float64)
+    targets_arr = np.asarray(targets, dtype=np.float64)
+    if logits_arr.ndim != 2 or logits_arr.shape != targets_arr.shape:
+        raise ValueError(f"Expected matching 2D logits and targets, got {logits_arr.shape} vs {targets_arr.shape}.")
+    num_labels = logits_arr.shape[1]
+    temperatures = np.ones(num_labels, dtype=np.float32)
+    if logits_arr.shape[0] < 2:
+        return temperatures
+
+    for c in range(num_labels):
+        z = logits_arr[:, c]
+        y = targets_arr[:, c]
+
+        def nll_and_grad(log_t_arr: np.ndarray) -> Tuple[float, np.ndarray]:
+            t = math.exp(float(log_t_arr[0]))
+            s = z / t
+            loss = float(np.mean(np.logaddexp(0.0, s) - y * s))
+            grad = float(np.mean((y - expit(s)) * s))
+            return loss, np.array([grad], dtype=np.float64)
+
+        init_loss, _ = nll_and_grad(np.array([0.0]))
+        res = minimize(
+            nll_and_grad,
+            x0=np.array([0.0], dtype=np.float64),
+            jac=True,
+            method="L-BFGS-B",
+            bounds=[(-3.0, 4.0)],
+        )
+        if res.success and float(res.fun) <= init_loss:
+            temperatures[c] = float(math.exp(float(res.x[0])))
+    return temperatures
+
+
+def apply_temperature_scaling(logits: np.ndarray, temperatures: np.ndarray) -> np.ndarray:
+    """Applies per-label temperatures to raw logits and returns calibrated probabilities."""
+    logits_arr = np.asarray(logits, dtype=np.float64)
+    temps_arr = np.maximum(np.asarray(temperatures, dtype=np.float64).reshape(1, -1), 1e-6)
+    return expit(logits_arr / temps_arr).astype(np.float32)
 
 
 def safe_metric(fn, *args, default: float = math.nan, **kwargs) -> float:
@@ -185,6 +259,8 @@ def evaluate_multilabel_predictions(
             "youden_j": (sensitivity + specificity - 1.0) if not math.isnan(sensitivity) and not math.isnan(specificity) else math.nan,
             "auroc": safe_metric(roc_auc_score, y_true, y_score) if has_both_classes else math.nan,
             "auprc": safe_metric(average_precision_score, y_true, y_score) if y_true.sum() > 0 else math.nan,
+            "ece": compute_ece(y_true, y_score),
+            "brier": compute_brier(y_true, y_score),
             "positive_count": int(y_true.sum()),
             "prevalence": float(y_true.mean()),
             "tp": int(tp), "tn": int(tn), "fp": int(fp), "fn": int(fn),
@@ -202,6 +278,8 @@ def evaluate_multilabel_predictions(
         "macro_recall": float(metrics_frame["recall"].mean(skipna=True)),
         "macro_auroc": float(metrics_frame["auroc"].mean(skipna=True)),
         "macro_auprc": float(metrics_frame["auprc"].mean(skipna=True)),
+        "macro_ece": float(metrics_frame["ece"].mean(skipna=True)),
+        "macro_brier": float(metrics_frame["brier"].mean(skipna=True)),
         "micro_f1": safe_metric(f1_score, targets, predictions, average="micro", zero_division=0),
         "samples_f1": safe_metric(f1_score, targets, predictions, average="samples", zero_division=0),
     }

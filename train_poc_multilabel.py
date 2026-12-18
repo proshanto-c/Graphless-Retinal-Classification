@@ -41,7 +41,7 @@ except ImportError:
     wandb = None
 
 from data_functions.BRSETGraphDataset import BRSETGraphDataset
-from gnn.patientgraphmodel import PatientGraphModel
+from gnn.patientgraphmodel import LateFusionModel, PatientGraphModel
 from utils.data_functions import LetterboxSquareResize, calculate_positive_weights, create_dataloader
 from utils.feature_engineering import (
     fit_demographic_specs,
@@ -49,7 +49,12 @@ from utils.feature_engineering import (
     preprocess_comorbidities,
 )
 from utils.logger import finish_wandb_run, start_wandb_run
-from utils.metrics import evaluate_multilabel_predictions, find_optimal_thresholds
+from utils.metrics import (
+    apply_temperature_scaling,
+    evaluate_multilabel_predictions,
+    find_optimal_thresholds,
+    fit_temperature_scaling,
+)
 from utils.train_functions import ModelEMA, graph_epoch
 from utils.util_functions import (
     autocast_context,
@@ -83,10 +88,17 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--validation-manifest", type=str, default="image_validation_12.csv")
     p.add_argument("--test-manifest", type=str, default="image_evaluation_12.csv")
     p.add_argument("--output-dir", type=Path, default=None, help="Output directory for checkpoints & metrics.")
-    p.add_argument("--skip-test", action="store_true", help="Skip evaluation on the held-out test split.")
+    p.add_argument("--eval-test", action="store_true", help="Evaluate on the held-out test split after training (skipped by default during training unless --eval-test or --eval-only is passed).")
+    p.add_argument("--skip-test", action="store_true", help="Force-skip evaluation on the held-out test split even under --eval-only or --eval-test.")
     p.add_argument("--eval-only", action="store_true", help="Skip training and evaluate the saved best checkpoint.")
 
-    # Modality & Vision Patchification
+    # Architecture, SDPA Ablations, Modality & Vision Patchification
+    p.add_argument("--architecture", type=str, default="sdpa", choices=["sdpa", "late_fusion_mlp"], help="Multimodal model architecture ('sdpa' or matched 'late_fusion_mlp' baseline).")
+    p.add_argument("--label-only-final", action=argparse.BooleanOptionalAction, default=True, help="Query only label tokens in the final SDPA layer (use --no-label-only-final for full N^2 last layer).")
+    p.add_argument("--edge-type-bias", action=argparse.BooleanOptionalAction, default=True, help="Enable learnable pairwise node-type attention bias in SDPA layers.")
+    p.add_argument("--gaussian-bias", action=argparse.BooleanOptionalAction, default=True, help="Enable 2D Gaussian spatial patch prior in SDPA layers.")
+    p.add_argument("--demo-corr", action=argparse.BooleanOptionalAction, default=True, help="Enable clinical variable association matrix prior in SDPA layers.")
+    p.add_argument("--label-corr", action=argparse.BooleanOptionalAction, default=True, help="Enable label Pearson correlation matrix prior in SDPA layers.")
     p.add_argument("--modality", type=str, default="img_ctx", choices=["img_ctx", "image_only", "ctx_only"])
     p.add_argument("--image-encoder", type=str, default="conv_stem", choices=["conv_stem", "vit_patchify", "retfound_mae", "vit_small_patch16"])
     p.add_argument("--image-size", type=int, default=None, help="Input spatial size (defaults to 384 for retfound_mae, 512 otherwise).")
@@ -147,26 +159,27 @@ def format_per_label_table(df: pd.DataFrame, title: str) -> str:
     """Formats per-label evaluation metrics into a clean summary table."""
     lines = [
         f"\n--- {title} ---",
-        f"{'Label':<24} {'AUPRC':<9} {'AUROC':<9} {'F1':<9} {'Accuracy':<10} {'Bal_Acc':<10} {'Precision':<10} {'Recall':<9} {'Threshold':<9}",
-        "-" * 105,
+        f"{'Label':<24} {'AUPRC':<8} {'AUROC':<8} {'F1':<8} {'Bal_Acc':<9} {'Prec':<8} {'Rec':<8} {'ECE':<8} {'Brier':<8} {'Thresh':<8}",
+        "-" * 107,
     ]
     for _, r in df.iterrows():
         lbl = str(r["label"])
         auprc_val = float(r.get("auprc", float("nan")))
         auroc_val = float(r.get("auroc", float("nan")))
         f1_val = float(r.get("f1", float("nan")))
-        acc_val = float(r.get("accuracy", float("nan")))
         bal_acc_val = float(r.get("balanced_accuracy", float("nan")))
         prec_val = float(r.get("precision", float("nan")))
         rec_val = float(r.get("recall", float("nan")))
+        ece_val = float(r.get("ece", float("nan")))
+        brier_val = float(r.get("brier", float("nan")))
         thresh_val = float(r.get("threshold", float("nan")))
 
         fmt = lambda v: f"{v:.4f}" if not math.isnan(v) else "N/A"
         lines.append(
-            f"{lbl:<24} {fmt(auprc_val):<9} {fmt(auroc_val):<9} {fmt(f1_val):<9} "
-            f"{fmt(acc_val):<10} {fmt(bal_acc_val):<10} {fmt(prec_val):<10} {fmt(rec_val):<9} {fmt(thresh_val):<9}"
+            f"{lbl:<24} {fmt(auprc_val):<8} {fmt(auroc_val):<8} {fmt(f1_val):<8} "
+            f"{fmt(bal_acc_val):<9} {fmt(prec_val):<8} {fmt(rec_val):<8} {fmt(ece_val):<8} {fmt(brier_val):<8} {fmt(thresh_val):<8}"
         )
-    lines.append("-" * 105)
+    lines.append("-" * 107)
     return "\n".join(lines)
 
 
@@ -182,6 +195,8 @@ def build_per_label_dict(metrics_df: pd.DataFrame) -> Dict[str, Dict[str, Any]]:
             "Balanced_Accuracy": float(r["balanced_accuracy"]),
             "Precision": float(r["precision"]),
             "Recall": float(r["recall"]),
+            "ECE": float(r.get("ece", float("nan"))),
+            "Brier": float(r.get("brier", float("nan"))),
             "Optimal_Threshold": float(r["threshold"]),
             "TP": int(r["tp"]),
             "TN": int(r["tn"]),
@@ -549,10 +564,24 @@ def main() -> None:
         kd_suffix = "_kd"
     else:
         kd_suffix = ""
+    ablation_tags = []
+    if args.architecture == "sdpa":
+        if not args.label_only_final:
+            ablation_tags.append("nolof")
+        if not args.edge_type_bias:
+            ablation_tags.append("noetb")
+        if not args.gaussian_bias:
+            ablation_tags.append("nogb")
+        if not args.demo_corr:
+            ablation_tags.append("nodc")
+        if not args.label_corr:
+            ablation_tags.append("nolc")
+    ablation_suffix = ("_" + "_".join(ablation_tags)) if ablation_tags else ""
+    arch_slug = "sdpa" if args.architecture == "sdpa" else "late_mlp"
     default_run_dir = (
-        f"poc_multilabel_sdpa_{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}_{args.modality}_{args.seed}"
+        f"poc_multilabel_{arch_slug}_{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}{ablation_suffix}_{args.modality}_{args.seed}"
         if is_pretrained_vit
-        else f"poc_multilabel_sdpa_{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}_{args.modality}_{args.seed}"
+        else f"poc_multilabel_{arch_slug}_{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}{ablation_suffix}_{args.modality}_{args.seed}"
     )
     output_dir = (args.output_dir or (root / "runs" / default_run_dir)).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -561,11 +590,17 @@ def main() -> None:
     device = select_device(args.device)
     amp_enabled = (not args.no_amp) and device.type == "cuda"
 
+    arch_banner = "FULLY-CONNECTED SDPA" if args.architecture == "sdpa" else "LATE-FUSION MLP"
     print_runtime(device)
     print("===================================================================")
-    print(f" POC MULTILABEL TRAINING: FULLY-CONNECTED SDPA + {args.image_encoder.upper()}")
+    print(f" POC MULTILABEL TRAINING: {arch_banner} + {args.image_encoder.upper()}")
     print("===================================================================")
-    print(f"Modality: {args.modality} (use_image={use_image_features}, use_context={use_context})")
+    print(f"Architecture: {args.architecture} | Modality: {args.modality} (use_image={use_image_features}, use_context={use_context})")
+    if args.architecture == "sdpa":
+        print(
+            f"SDPA Structure: label_only_final={args.label_only_final}, edge_type_bias={args.edge_type_bias}, "
+            f"gaussian_bias={args.gaussian_bias}, demo_corr={args.demo_corr}, label_corr={args.label_corr}"
+        )
     print(f"Image Encoder: {args.image_encoder} | Image: {args.image_size}x{args.image_size} | Patch: {args.patch_size} | AspectPreserve: {aspect_preserve} | GradCkpt: {grad_checkpointing}")
     print(f"Regularization: drop_path={args.drop_path_rate}, weight_decay={args.weight_decay}, fundus_aug={args.fundus_aug}, hflip={args.hflip}, ema_decay={args.ema_decay}")
     print(f"Hyperparams: hidden_dim={args.hidden_dim}, dropout={args.dropout}, lr={args.lr}, layers={args.num_layers}, heads={args.heads}")
@@ -589,7 +624,8 @@ def main() -> None:
         print(f"Warning: Expected 25 patient variables (5 base clinical + 20 comorbidities), found {len(demo_columns)}.")
 
     test_manifest_path = prepared_dir / args.test_manifest
-    has_test_split = (not args.skip_test) and test_manifest_path.exists()
+    run_test_eval = (not args.skip_test) and (args.eval_test or args.eval_only)
+    has_test_split = run_test_eval and test_manifest_path.exists()
     if has_test_split:
         test_frame = pd.read_csv(test_manifest_path)
         test_frame, _ = preprocess_comorbidities(test_frame, valid_comorb=top_comorb)
@@ -766,8 +802,8 @@ def main() -> None:
         else None
     )
 
-    # 3. Initialize Full-Graph SDPA Model
-    model = PatientGraphModel(
+    # 3. Initialize Multimodal Model (Fully-Connected SDPA or Matched Late-Fusion MLP)
+    common_model_kwargs = dict(
         num_labels=len(MULTILABEL_TARGETS),
         demographic_specs=demo_specs,
         hidden_dim=args.hidden_dim,
@@ -780,13 +816,24 @@ def main() -> None:
         image_size=args.image_size,
         patch_size=args.patch_size,
         image_encoder=args.image_encoder,
-        demo_corr_matrix=train_dataset.demo_corr_matrix,
-        label_corr_matrix=train_dataset.label_corr_matrix,
         pretrained_encoder=(not args.eval_only),
         freeze_image_backbone=args.freeze_backbone,
         grad_checkpointing=grad_checkpointing,
         drop_path_rate=args.drop_path_rate,
-    ).to(device)
+    )
+    if args.architecture == "late_fusion_mlp":
+        model = LateFusionModel(**common_model_kwargs).to(device)
+    else:
+        model = PatientGraphModel(
+            **common_model_kwargs,
+            demo_corr_matrix=train_dataset.demo_corr_matrix,
+            label_corr_matrix=train_dataset.label_corr_matrix,
+            label_only_final=args.label_only_final,
+            use_edge_type_bias=args.edge_type_bias,
+            use_gaussian_bias=args.gaussian_bias,
+            use_demo_corr=args.demo_corr,
+            use_label_corr=args.label_corr,
+        ).to(device)
 
     if args.compile and os.name != "nt":
         try:
@@ -803,7 +850,15 @@ def main() -> None:
     n_total_nodes = n_patch_nodes + n_demo_nodes + n_label_nodes
 
     print("Model Summary:")
-    print(f"  • Fully-Connected SDPA Nodes: {n_patch_nodes} patches + {n_demo_nodes} patient vars + {n_label_nodes} labels = {n_total_nodes} nodes")
+    if args.architecture == "late_fusion_mlp":
+        print(
+            f"  • Late-Fusion MLP: {n_patch_nodes} patches (mean-pooled) + {n_demo_nodes} patient vars -> {n_label_nodes} outputs"
+        )
+    else:
+        final_note = " (final layer: label-only queries)" if args.label_only_final else ""
+        print(
+            f"  • Fully-Connected SDPA Nodes: {n_patch_nodes} patches + {n_demo_nodes} patient vars + {n_label_nodes} labels = {n_total_nodes} nodes{final_note}"
+        )
     print(f"  • Parameters: {total_params:,} total | {trainable_params:,} trainable\n")
 
     kd_patch_proj = None
@@ -884,11 +939,18 @@ def main() -> None:
     pos_embed_kind = (
         f"{args.image_encoder}_pretrained_2d" if is_pretrained_vit else "2d_sincos_learnable"
     )
+    arch_family_id = "fully_connected_sdpa" if args.architecture == "sdpa" else "late_fusion_mlp"
     run_config = {
         "experiment": f"poc_multilabel_{args.modality}",
-        "architecture": f"fully_connected_sdpa_{args.image_encoder}",
+        "arch_family": args.architecture,
+        "architecture": f"{arch_family_id}_{args.image_encoder}",
         "image_encoder": args.image_encoder,
         "patch_pos_embed": pos_embed_kind,
+        "label_only_final": bool(args.label_only_final) if args.architecture == "sdpa" else None,
+        "use_edge_type_bias": bool(args.edge_type_bias) if args.architecture == "sdpa" else None,
+        "use_gaussian_bias": bool(args.gaussian_bias) if args.architecture == "sdpa" else None,
+        "use_demo_corr": bool(args.demo_corr) if args.architecture == "sdpa" else None,
+        "use_label_corr": bool(args.label_corr) if args.architecture == "sdpa" else None,
         "target": "multilabel",
         "labels": MULTILABEL_TARGETS,
         "modality": args.modality,
@@ -937,10 +999,11 @@ def main() -> None:
     }
     write_json(output_dir / "run_config.json", run_config)
 
+    arch_wandb_prefix = "" if args.architecture == "sdpa" else "late_mlp_"
     default_wandb_name = (
-        f"poc_multilabel_{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}_{args.modality}_seed{args.seed}"
+        f"poc_multilabel_{arch_wandb_prefix}{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}{ablation_suffix}_{args.modality}_seed{args.seed}"
         if is_pretrained_vit
-        else f"poc_multilabel_{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}_{args.modality}_seed{args.seed}"
+        else f"poc_multilabel_{arch_wandb_prefix}{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}{ablation_suffix}_{args.modality}_seed{args.seed}"
     )
     wandb_run_name = args.wandb_run_name or default_wandb_name
     wandb_run = start_wandb_run(
@@ -949,8 +1012,8 @@ def main() -> None:
         config=run_config,
         output_dir=output_dir,
         entity=args.wandb_entity,
-        group="PoC-Multilabel-SDPA",
-        tags=["poc", "multilabel", "fully_connected_sdpa", args.image_encoder, args.modality],
+        group="PoC-Multilabel-SDPA" if args.architecture == "sdpa" else "PoC-Multilabel-LateMLP",
+        tags=["poc", "multilabel", arch_family_id, args.image_encoder, args.modality],
         mode=args.wandb_mode,
     )
 
@@ -1099,10 +1162,10 @@ def main() -> None:
             final_ckpt_path,
         )
 
-    # 5. Final Validation Evaluation & Threshold Calibration from Best Checkpoint
+    # 5. Final Validation Evaluation & Calibration from Best Checkpoint
     if best_auprc_path.exists():
         ckpt = torch.load(best_auprc_path, map_location=device, weights_only=False)
-        raw_model.load_state_dict(ckpt["model_state_dict"], strict=False)
+        raw_model.load_state_dict(ckpt["model_state_dict"], strict=True)
         best_epoch_num = int(ckpt.get("epoch", args.epochs))
     else:
         best_epoch_num = args.epochs
@@ -1133,9 +1196,31 @@ def main() -> None:
         thresholds=final_best_thresholds,
     )
 
+    # Fit per-label temperature scaling on validation logits
+    temperatures = fit_temperature_scaling(final_val_res["logits"], final_val_res["targets"])
+    val_temp_probs = apply_temperature_scaling(final_val_res["logits"], temperatures)
+    temp_best_thresholds, _ = find_optimal_thresholds(
+        targets=final_val_res["targets"],
+        probabilities=val_temp_probs,
+        label_names=MULTILABEL_TARGETS,
+        step=args.threshold_step,
+    )
+    val_temp_mf, val_temp_summary, _ = evaluate_multilabel_predictions(
+        targets=final_val_res["targets"],
+        probabilities=val_temp_probs,
+        label_names=MULTILABEL_TARGETS,
+        thresholds=temp_best_thresholds,
+    )
+    _, val_temp_05_summary, _ = evaluate_multilabel_predictions(
+        targets=final_val_res["targets"],
+        probabilities=val_temp_probs,
+        label_names=MULTILABEL_TARGETS,
+        thresholds=0.5,
+    )
+
     val_results = {
         "target": "multilabel",
-        "architecture": "fully_connected_sdpa",
+        "architecture": arch_family_id,
         "modality": args.modality,
         "labels": MULTILABEL_TARGETS,
         "best_epoch": best_epoch_num,
@@ -1146,9 +1231,18 @@ def main() -> None:
         "final_val_macro_f1_uncalibrated": float(final_val_res["summary"]["macro_f1"]),
         "final_val_macro_accuracy": float(val_calib_summary["macro_accuracy"]),
         "final_val_balanced_accuracy": float(val_calib_summary["macro_balanced_accuracy"]),
+        "final_val_macro_ece": float(val_calib_summary["macro_ece"]),
+        "final_val_macro_brier": float(val_calib_summary["macro_brier"]),
+        "final_val_temp_macro_ece": float(val_temp_summary["macro_ece"]),
+        "final_val_temp_macro_brier": float(val_temp_summary["macro_brier"]),
+        "final_val_temp_macro_f1_calibrated": float(val_temp_summary["macro_f1"]),
+        "final_val_temp_macro_f1_05": float(val_temp_05_summary["macro_f1"]),
+        "temperatures": temperatures.tolist(),
         "optimal_thresholds": final_best_thresholds.tolist(),
+        "temp_optimal_thresholds": temp_best_thresholds.tolist(),
         "config": run_config,
         "per_label": build_per_label_dict(val_calib_mf),
+        "per_label_temp_scaled": build_per_label_dict(val_temp_mf),
     }
     write_json(output_dir / "best_val_eval_results.json", val_results)
 
@@ -1156,11 +1250,13 @@ def main() -> None:
         f"\n[PoC Validation Complete] Best Epoch: {best_epoch_num} | "
         f"Macro AUPRC: {val_results['final_val_macro_auprc']:.4f} | "
         f"Macro AUROC: {val_results['final_val_macro_auroc']:.4f} | "
-        f"Calibrated F1: {val_results['final_val_macro_f1_calibrated']:.4f}"
+        f"Calibrated F1: {val_results['final_val_macro_f1_calibrated']:.4f} | "
+        f"ECE: {val_results['final_val_macro_ece']:.4f} -> TempScaled ECE: {val_results['final_val_temp_macro_ece']:.4f} | "
+        f"Brier: {val_results['final_val_macro_brier']:.4f} -> {val_results['final_val_temp_macro_brier']:.4f}"
     )
     print(format_per_label_table(val_calib_mf, f"Validation Evaluation (Threshold Step {args.threshold_step})"))
 
-    # 6. Held-Out Test Evaluation using Validation-Calibrated Thresholds
+    # 6. Held-Out Test Evaluation using Validation-Calibrated Thresholds & Temperature Scaling
     if test_loader is not None:
         print(f"\n--> Running Held-Out Test Evaluation on '{args.test_manifest}'...")
         test_res = graph_epoch(
@@ -1188,9 +1284,23 @@ def main() -> None:
             thresholds=0.5,
         )
 
+        test_temp_probs = apply_temperature_scaling(test_res["logits"], temperatures)
+        test_temp_calib_mf, test_temp_calib_summary, _ = evaluate_multilabel_predictions(
+            targets=test_res["targets"],
+            probabilities=test_temp_probs,
+            label_names=MULTILABEL_TARGETS,
+            thresholds=temp_best_thresholds,
+        )
+        _, test_temp_05_summary, _ = evaluate_multilabel_predictions(
+            targets=test_res["targets"],
+            probabilities=test_temp_probs,
+            label_names=MULTILABEL_TARGETS,
+            thresholds=0.5,
+        )
+
         test_results = {
             "target": "multilabel",
-            "architecture": "fully_connected_sdpa",
+            "architecture": arch_family_id,
             "modality": args.modality,
             "labels": MULTILABEL_TARGETS,
             "best_epoch": best_epoch_num,
@@ -1202,15 +1312,26 @@ def main() -> None:
             "test_macro_f1_uncalibrated": float(test_uncalib_summary["macro_f1"]),
             "test_macro_accuracy_calibrated": float(test_calib_summary["macro_accuracy"]),
             "test_macro_balanced_accuracy": float(test_calib_summary["macro_balanced_accuracy"]),
+            "test_macro_ece": float(test_calib_summary["macro_ece"]),
+            "test_macro_brier": float(test_calib_summary["macro_brier"]),
+            "test_temp_macro_ece": float(test_temp_calib_summary["macro_ece"]),
+            "test_temp_macro_brier": float(test_temp_calib_summary["macro_brier"]),
+            "test_temp_macro_f1_calibrated": float(test_temp_calib_summary["macro_f1"]),
+            "test_temp_macro_f1_05": float(test_temp_05_summary["macro_f1"]),
+            "temperatures": temperatures.tolist(),
             "calibrated_thresholds": final_best_thresholds.tolist(),
+            "temp_calibrated_thresholds": temp_best_thresholds.tolist(),
             "per_label": build_per_label_dict(test_calib_mf),
+            "per_label_temp_scaled": build_per_label_dict(test_temp_calib_mf),
         }
         write_json(output_dir / "test_evaluation_results.json", test_results)
 
         print(
             f"[PoC Held-Out Test Complete] Macro AUPRC: {test_results['test_macro_auprc']:.4f} | "
             f"Macro AUROC: {test_results['test_macro_auroc']:.4f} | "
-            f"Calibrated F1: {test_results['test_macro_f1_calibrated']:.4f}"
+            f"Calibrated F1: {test_results['test_macro_f1_calibrated']:.4f} | "
+            f"ECE: {test_results['test_macro_ece']:.4f} -> TempScaled ECE: {test_results['test_temp_macro_ece']:.4f} | "
+            f"Brier: {test_results['test_macro_brier']:.4f} -> {test_results['test_temp_macro_brier']:.4f}"
         )
         print(format_per_label_table(test_calib_mf, "Held-Out Test Evaluation (Val-Calibrated Thresholds)"))
 

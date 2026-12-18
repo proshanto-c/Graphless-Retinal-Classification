@@ -282,12 +282,24 @@ class DenseGraphAttention(nn.Module):
         use_image_features: bool = True,
         use_context: bool = True,
         ffn_mult: int = 2,
+        label_only: bool = False,
+        use_edge_type_bias: bool = True,
+        use_gaussian_bias: bool = True,
+        use_demo_corr: bool = True,
+        use_label_corr: bool = True,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
         self.heads = heads
         self.head_dim = hidden_dim // heads if hidden_dim % heads == 0 else hidden_dim
         self.inner_dim = self.head_dim * heads
+        self.dropout = dropout
+        self.num_node_types = num_node_types
+        self.label_only = label_only
+        self.use_edge_type_bias = use_edge_type_bias
+        self.use_gaussian_bias = bool(use_gaussian_bias and use_image_features and not label_only)
+        self.use_demo_corr = bool(use_demo_corr and use_context and not label_only)
+        self.use_label_corr = bool(use_label_corr)
         self.dropout = dropout
 
         self.q_proj = nn.Linear(hidden_dim, self.inner_dim, bias=False)
@@ -309,17 +321,26 @@ class DenseGraphAttention(nn.Module):
         else:
             self.ffn = None
 
-        # Pairwise heterogeneous edge-type bias: [heads, dst_type, src_type]
-        self.edge_type_bias = nn.Parameter(torch.zeros(heads, num_node_types, num_node_types))
+        # Pairwise heterogeneous edge-type bias:
+        # [heads, dst_type, src_type] for full self-attention, or [heads, 1, src_type] when label_only=True
+        if self.use_edge_type_bias:
+            dst_types = 1 if self.label_only else num_node_types
+            self.edge_type_bias: Optional[nn.Parameter] = nn.Parameter(
+                torch.zeros(heads, dst_types, num_node_types)
+            )
+        else:
+            self.register_parameter("edge_type_bias", None)
 
-        # Per-head scaling for continuous structural edge priors
+        # Per-head scaling for continuous structural edge priors (disabled components have no Parameter)
         self.patch_bias_scale: Optional[nn.Parameter] = (
-            nn.Parameter(torch.ones(1, heads, 1, 1)) if use_image_features else None
+            nn.Parameter(torch.ones(1, heads, 1, 1)) if self.use_gaussian_bias else None
         )
         self.demo_bias_scale: Optional[nn.Parameter] = (
-            nn.Parameter(torch.ones(1, heads, 1, 1)) if use_context else None
+            nn.Parameter(torch.ones(1, heads, 1, 1)) if self.use_demo_corr else None
         )
-        self.label_bias_scale = nn.Parameter(torch.ones(1, heads, 1, 1))
+        self.label_bias_scale: Optional[nn.Parameter] = (
+            nn.Parameter(torch.ones(1, heads, 1, 1)) if self.use_label_corr else None
+        )
 
     def forward(
         self,
@@ -338,71 +359,310 @@ class DenseGraphAttention(nn.Module):
         x: [B, N, D]
         node_types: [N] long tensor of node type indices in [0, num_node_types - 1]
         key_padding_mask: optional [B, N] bool tensor (True = valid, False = padded)
+        If label_only=True, only the trailing `n_labels` label tokens act as queries and are returned [B, n_labels, D].
         """
         b, n, _ = x.shape
 
-        q = self.q_proj(x).view(b, n, self.heads, self.head_dim).transpose(1, 2)
+        x_q = x[:, -n_labels:, :] if self.label_only else x
+        q_len = n_labels if self.label_only else n
+
+        q = self.q_proj(x_q).view(b, q_len, self.heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(b, n, self.heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(b, n, self.heads, self.head_dim).transpose(1, 2)
 
-        # Pairwise node-type attention bias: [1, heads, N, N]
-        type_bias = self.edge_type_bias[:, node_types][:, :, node_types].unsqueeze(0).to(dtype=q.dtype)
+        # Pairwise node-type attention bias: [1, heads, q_len, N] (via broadcast when label_only)
+        type_bias: Optional[torch.Tensor] = None
+        if self.edge_type_bias is not None:
+            if self.label_only:
+                type_bias = self.edge_type_bias[:, :, node_types].unsqueeze(0).to(dtype=q.dtype)
+            else:
+                type_bias = self.edge_type_bias[:, node_types][:, :, node_types].unsqueeze(0).to(dtype=q.dtype)
 
         # Disjoint diagonal edge-prior blocks constructed without overlapping writes
-        edge_prior = torch.zeros((1, self.heads, n, n), device=x.device, dtype=q.dtype)
-        if n_patches_total > 0 and patch_gaussian_bias is not None and self.patch_bias_scale is not None:
-            edge_prior[:, :, :n_patches_total, :n_patches_total] = (
-                self.patch_bias_scale * patch_gaussian_bias
-            ).to(dtype=q.dtype)
-
+        has_patch_prior = (
+            (not self.label_only)
+            and n_patches_total > 0
+            and patch_gaussian_bias is not None
+            and self.patch_bias_scale is not None
+        )
         demo_start = n_patches_total
         demo_end = demo_start + n_demo
-        if n_demo > 0 and demo_corr_matrix is not None and self.demo_bias_scale is not None:
-            edge_prior[:, :, demo_start:demo_end, demo_start:demo_end] = (
-                self.demo_bias_scale * demo_corr_matrix
-            ).to(dtype=q.dtype)
+        has_demo_prior = (
+            (not self.label_only)
+            and n_demo > 0
+            and demo_corr_matrix is not None
+            and self.demo_bias_scale is not None
+        )
+        has_label_prior = n_labels > 0 and label_corr_matrix is not None and self.label_bias_scale is not None
 
-        if n_labels > 0 and label_corr_matrix is not None:
-            edge_prior[:, :, demo_end:, demo_end:] = (
-                self.label_bias_scale * label_corr_matrix
-            ).to(dtype=q.dtype)
+        edge_prior: Optional[torch.Tensor] = None
+        if has_patch_prior or has_demo_prior or has_label_prior:
+            edge_prior = torch.zeros((1, self.heads, q_len, n), device=x.device, dtype=q.dtype)
+            if has_patch_prior:
+                edge_prior[:, :, :n_patches_total, :n_patches_total] = (
+                    self.patch_bias_scale * patch_gaussian_bias
+                ).to(dtype=q.dtype)
+            if has_demo_prior:
+                edge_prior[:, :, demo_start:demo_end, demo_start:demo_end] = (
+                    self.demo_bias_scale * demo_corr_matrix
+                ).to(dtype=q.dtype)
+            if has_label_prior:
+                if self.label_only:
+                    edge_prior[:, :, :, demo_end:] = (
+                        self.label_bias_scale * label_corr_matrix
+                    ).to(dtype=q.dtype)
+                else:
+                    edge_prior[:, :, demo_end:, demo_end:] = (
+                        self.label_bias_scale * label_corr_matrix
+                    ).to(dtype=q.dtype)
 
-        attn_mask = type_bias + edge_prior
+        if type_bias is not None and edge_prior is not None:
+            attn_mask: Optional[torch.Tensor] = type_bias + edge_prior
+        elif type_bias is not None:
+            attn_mask = type_bias.expand(-1, -1, q_len, -1)
+        elif edge_prior is not None:
+            attn_mask = edge_prior
+        else:
+            attn_mask = None
+
         if key_padding_mask is not None:
-            attn_mask = attn_mask.expand(b, -1, -1, -1).masked_fill(
-                ~key_padding_mask[:, None, None, :], float("-inf")
-            )
+            if attn_mask is None:
+                attn_mask = torch.zeros((b, 1, q_len, n), device=x.device, dtype=q.dtype)
+            else:
+                attn_mask = attn_mask.expand(b, -1, q_len, n)
+            attn_mask = attn_mask.masked_fill(~key_padding_mask[:, None, None, :], float("-inf"))
 
         drop_p = self.dropout if self.training else 0.0
         attn_weights: Optional[torch.Tensor] = None
         if return_attention:
             scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-            scores = scores + attn_mask
+            if attn_mask is not None:
+                scores = scores + attn_mask
             attn_weights = torch.softmax(scores, dim=-1)
             attn_probs = F.dropout(attn_weights, p=drop_p, training=self.training) if drop_p > 0.0 else attn_weights
             attn_out = torch.matmul(attn_probs, v)
         else:
+            attn_mask_arg = attn_mask.contiguous() if attn_mask is not None else None
             attn_out = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=attn_mask.contiguous(), dropout_p=drop_p
+                q, k, v, attn_mask=attn_mask_arg, dropout_p=drop_p
             )
 
-        attn_out = attn_out.transpose(1, 2).reshape(b, n, self.inner_dim)
+        attn_out = attn_out.transpose(1, 2).reshape(b, q_len, self.inner_dim)
         attn_out = F.dropout(self.out_proj(attn_out), p=drop_p, training=self.training)
-        x = self.norm1(x + attn_out)
+        x_out = self.norm1(x_q + attn_out)
 
         if self.ffn is not None:
-            x = self.norm2(x + self.ffn(x))
+            x_out = self.norm2(x_out + self.ffn(x_out))
 
-        if key_padding_mask is not None:
-            x = x * key_padding_mask.unsqueeze(-1).to(dtype=x.dtype)
+        if (not self.label_only) and key_padding_mask is not None:
+            x_out = x_out * key_padding_mask.unsqueeze(-1).to(dtype=x_out.dtype)
 
         if return_attention:
             assert attn_weights is not None
-            return x, attn_weights
-        return x
+            return x_out, attn_weights
+        return x_out
 
 
-class PatientGraphModel(nn.Module):
+def build_patch_embed(
+    image_encoder: str,
+    image_size: int,
+    patch_size: int,
+    in_channels: int,
+    hidden_dim: int,
+    pretrained_encoder: bool = True,
+    freeze_image_backbone: bool = False,
+    grad_checkpointing: bool = False,
+    drop_path_rate: float = 0.0,
+    retfound_model_name: str = "hf-hub:bitfount/RETFound_MAE",
+    vit_small_model_name: str = "vit_small_patch16_384.augreg_in21k_ft_in1k",
+) -> nn.Module:
+    """Factory for image patch tokenizers shared between SDPA and baseline models."""
+    if image_encoder == "conv_stem":
+        return ConvStemPatchEmbed(
+            image_size=image_size,
+            patch_size=patch_size,
+            in_channels=in_channels,
+            hidden_dim=hidden_dim,
+        )
+    if image_encoder == "vit_patchify":
+        return ViTPatchEmbed(
+            image_size=image_size,
+            patch_size=patch_size,
+            in_channels=in_channels,
+            hidden_dim=hidden_dim,
+        )
+    if image_encoder == "retfound_mae":
+        return PretrainedViTPatchEmbed(
+            image_size=image_size,
+            patch_size=patch_size,
+            in_channels=in_channels,
+            hidden_dim=hidden_dim,
+            model_name=retfound_model_name,
+            pretrained=pretrained_encoder,
+            freeze_backbone=freeze_image_backbone,
+            grad_checkpointing=grad_checkpointing,
+            drop_path_rate=drop_path_rate,
+        )
+    if image_encoder == "vit_small_patch16":
+        return PretrainedViTPatchEmbed(
+            image_size=image_size,
+            patch_size=patch_size,
+            in_channels=in_channels,
+            hidden_dim=hidden_dim,
+            model_name=vit_small_model_name,
+            pretrained=pretrained_encoder,
+            freeze_backbone=freeze_image_backbone,
+            grad_checkpointing=grad_checkpointing,
+            drop_path_rate=drop_path_rate,
+        )
+    raise ValueError(
+        "image_encoder must be 'conv_stem', 'vit_patchify', 'retfound_mae', or 'vit_small_patch16'"
+    )
+
+
+class _BaseMultimodalEncoder(nn.Module):
+    """Shared image-patch and tabular clinical feature encoders for multimodal models."""
+
+    def _init_multimodal_encoders(
+        self,
+        num_labels: int,
+        demographic_specs: Sequence[DemographicSpec],
+        hidden_dim: int,
+        dropout: float,
+        initial_biases: Optional[Sequence[float]],
+        use_context: bool,
+        use_image_features: bool,
+        image_size: int,
+        patch_size: int,
+        in_channels: int,
+        image_encoder: str,
+        pretrained_encoder: bool,
+        freeze_image_backbone: bool,
+        grad_checkpointing: bool,
+        drop_path_rate: float,
+        retfound_model_name: str,
+        vit_small_model_name: str,
+    ) -> None:
+        self.use_context = use_context
+        self.use_image_features = use_image_features
+        self.image_encoder = image_encoder
+        self.num_labels = num_labels
+        self.hidden_dim = hidden_dim
+        self.demographic_specs = list(demographic_specs)
+        self.dropout = dropout
+        self.has_context = bool(use_context and len(self.demographic_specs) > 0)
+
+        if not self.use_image_features and not self.has_context:
+            raise ValueError(
+                "At least one active input modality (use_image_features or use_context with specs) is required."
+            )
+
+        if self.use_image_features and image_size % patch_size != 0:
+            raise ValueError(
+                f"image_size ({image_size}) must be divisible by patch_size ({patch_size})."
+            )
+
+        self.image_size = image_size
+        self.patch_size = patch_size
+        self.grid_h = self.image_size // self.patch_size
+        self.grid_w = self.image_size // self.patch_size
+        self.n_patches = self.grid_h * self.grid_w
+
+        if self.use_image_features:
+            self.patch_embed: Optional[nn.Module] = build_patch_embed(
+                image_encoder=image_encoder,
+                image_size=image_size,
+                patch_size=patch_size,
+                in_channels=in_channels,
+                hidden_dim=hidden_dim,
+                pretrained_encoder=pretrained_encoder,
+                freeze_image_backbone=freeze_image_backbone,
+                grad_checkpointing=grad_checkpointing,
+                drop_path_rate=drop_path_rate,
+                retfound_model_name=retfound_model_name,
+                vit_small_model_name=vit_small_model_name,
+            )
+        else:
+            self.patch_embed = None
+
+        self.cat_field_to_table: Dict[int, int] = {}
+        if self.has_context:
+            self.demo_field_embed = nn.Embedding(len(self.demographic_specs), hidden_dim)
+            self.demo_kind_embed = nn.Embedding(2, hidden_dim)
+            self.demo_numeric = nn.Sequential(
+                nn.Linear(2, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.ReLU(),
+                nn.Linear(hidden_dim, hidden_dim),
+            )
+            self.demo_cat_tables = nn.ModuleList()
+            cat_count = 0
+            for field_idx, spec in enumerate(self.demographic_specs):
+                if spec.kind == "categorical":
+                    size = len(spec.vocab or {"__UNK__": 0})
+                    self.demo_cat_tables.append(nn.Embedding(size, hidden_dim))
+                    self.cat_field_to_table[field_idx] = cat_count
+                    cat_count += 1
+        else:
+            self.demo_field_embed = None
+            self.demo_kind_embed = None
+            self.demo_numeric = None
+            self.demo_cat_tables = None
+
+        if initial_biases is not None:
+            bias_tensor = torch.tensor(initial_biases, dtype=torch.float32)
+        else:
+            bias_tensor = torch.zeros(num_labels, dtype=torch.float32)
+        self.output_bias = nn.Parameter(bias_tensor)
+
+    def _encode_demographic_tokens(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
+        field_idx = batch["demo_field_idx"].long()  # [B, N_d]
+        kind = batch["demo_kind"].long()  # [B, N_d]
+        num_value = batch["demo_num_value"].float()  # [B, N_d, 1]
+        cat_value = batch["demo_cat_value"].long()  # [B, N_d]
+        missing = batch["demo_missing"].float()  # [B, N_d, 1]
+
+        base = self.demo_field_embed(field_idx) + self.demo_kind_embed(kind)
+        value_embs = []
+        for i, spec in enumerate(self.demographic_specs):
+            if spec.kind == "numeric":
+                num_in = torch.cat([num_value[:, i, :], missing[:, i, :]], dim=-1)
+                value_embs.append(self.demo_numeric(num_in))
+            else:
+                value_embs.append(self.demo_cat_tables[self.cat_field_to_table[i]](cat_value[:, i]))
+        return base + torch.stack(value_embs, dim=1)
+
+    def _encode_patch_tokens(
+        self,
+        raw_images: torch.Tensor,
+        image_mask: Optional[torch.Tensor] = None,
+        token_bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if raw_images.dim() == 4:
+            raw_images = raw_images.unsqueeze(1)
+        b, m, c, h, w = raw_images.shape
+
+        if image_mask is not None and not image_mask.all():
+            valid_imgs = raw_images[image_mask]
+            encoded_valid = self.patch_embed(valid_imgs)
+            if token_bias is not None:
+                encoded_valid = encoded_valid + token_bias
+            out = torch.zeros(
+                (b, m, self.n_patches, self.hidden_dim),
+                device=raw_images.device,
+                dtype=encoded_valid.dtype,
+            )
+            out[image_mask] = encoded_valid
+            return out.reshape(b, m * self.n_patches, self.hidden_dim)
+
+        flat_imgs = raw_images.reshape(b * m, c, h, w)
+        encoded = self.patch_embed(flat_imgs)
+        if token_bias is not None:
+            encoded = encoded + token_bias
+        return encoded.view(b, m * self.n_patches, self.hidden_dim)
+
+
+class PatientGraphModel(_BaseMultimodalEncoder):
     """
     Fully-connected multimodal attention model simulating the entire heterogeneous
     graph (patches, demographics, and label prototypes) via dense SDPA without
@@ -433,31 +693,37 @@ class PatientGraphModel(nn.Module):
         drop_path_rate: float = 0.0,
         retfound_model_name: str = "hf-hub:bitfount/RETFound_MAE",
         vit_small_model_name: str = "vit_small_patch16_384.augreg_in21k_ft_in1k",
+        label_only_final: bool = True,
+        use_edge_type_bias: bool = True,
+        use_gaussian_bias: bool = True,
+        use_demo_corr: bool = True,
+        use_label_corr: bool = True,
     ) -> None:
         super().__init__()
-
-        self.use_context = use_context
-        self.use_image_features = use_image_features
-        self.image_encoder = image_encoder
-        self.num_labels = num_labels
-        self.hidden_dim = hidden_dim
-        self.demographic_specs = list(demographic_specs)
-        self.dropout = dropout
-        self.has_context = bool(use_context and len(self.demographic_specs) > 0)
-
-        if not self.use_image_features and not self.has_context:
-            raise ValueError("At least one active input modality (use_image_features or use_context with specs) is required.")
-
-        if self.use_image_features and image_size % patch_size != 0:
-            raise ValueError(
-                f"image_size ({image_size}) must be divisible by patch_size ({patch_size})."
-            )
-
-        self.image_size = image_size
-        self.patch_size = patch_size
-        self.grid_h = self.image_size // self.patch_size
-        self.grid_w = self.image_size // self.patch_size
-        self.n_patches = self.grid_h * self.grid_w
+        self._init_multimodal_encoders(
+            num_labels=num_labels,
+            demographic_specs=demographic_specs,
+            hidden_dim=hidden_dim,
+            dropout=dropout,
+            initial_biases=initial_biases,
+            use_context=use_context,
+            use_image_features=use_image_features,
+            image_size=image_size,
+            patch_size=patch_size,
+            in_channels=in_channels,
+            image_encoder=image_encoder,
+            pretrained_encoder=pretrained_encoder,
+            freeze_image_backbone=freeze_image_backbone,
+            grad_checkpointing=grad_checkpointing,
+            drop_path_rate=drop_path_rate,
+            retfound_model_name=retfound_model_name,
+            vit_small_model_name=vit_small_model_name,
+        )
+        self.label_only_final = label_only_final
+        self.use_edge_type_bias = use_edge_type_bias
+        self.use_gaussian_bias = use_gaussian_bias
+        self.use_demo_corr = use_demo_corr
+        self.use_label_corr = use_label_corr
 
         # Fixed ordering of active node types
         active_types = []
@@ -497,78 +763,6 @@ class PatientGraphModel(nn.Module):
             label_corr = torch.eye(num_labels, dtype=torch.float32)
         self.register_buffer("label_corr_matrix", label_corr.view(1, 1, num_labels, num_labels))
 
-        # --- Patch Tokenizer (Conv Stem or Direct ViT Patchify) ---
-        if self.use_image_features:
-            if image_encoder == "conv_stem":
-                self.patch_embed: Optional[nn.Module] = ConvStemPatchEmbed(
-                    image_size=image_size,
-                    patch_size=patch_size,
-                    in_channels=in_channels,
-                    hidden_dim=hidden_dim,
-                )
-            elif image_encoder == "vit_patchify":
-                self.patch_embed = ViTPatchEmbed(
-                    image_size=image_size,
-                    patch_size=patch_size,
-                    in_channels=in_channels,
-                    hidden_dim=hidden_dim,
-                )
-            elif image_encoder == "retfound_mae":
-                self.patch_embed = PretrainedViTPatchEmbed(
-                    image_size=image_size,
-                    patch_size=patch_size,
-                    in_channels=in_channels,
-                    hidden_dim=hidden_dim,
-                    model_name=retfound_model_name,
-                    pretrained=pretrained_encoder,
-                    freeze_backbone=freeze_image_backbone,
-                    grad_checkpointing=grad_checkpointing,
-                    drop_path_rate=drop_path_rate,
-                )
-            elif image_encoder == "vit_small_patch16":
-                self.patch_embed = PretrainedViTPatchEmbed(
-                    image_size=image_size,
-                    patch_size=patch_size,
-                    in_channels=in_channels,
-                    hidden_dim=hidden_dim,
-                    model_name=vit_small_model_name,
-                    pretrained=pretrained_encoder,
-                    freeze_backbone=freeze_image_backbone,
-                    grad_checkpointing=grad_checkpointing,
-                    drop_path_rate=drop_path_rate,
-                )
-            else:
-                raise ValueError(
-                    "image_encoder must be 'conv_stem', 'vit_patchify', 'retfound_mae', or 'vit_small_patch16'"
-                )
-        else:
-            self.patch_embed = None
-
-        # --- Demographic Encoders ---
-        self.cat_field_to_table: Dict[int, int] = {}
-        if self.has_context:
-            self.demo_field_embed = nn.Embedding(len(self.demographic_specs), hidden_dim)
-            self.demo_kind_embed = nn.Embedding(2, hidden_dim)
-            self.demo_numeric = nn.Sequential(
-                nn.Linear(2, hidden_dim),
-                nn.LayerNorm(hidden_dim),
-                nn.ReLU(),
-                nn.Linear(hidden_dim, hidden_dim),
-            )
-            self.demo_cat_tables = nn.ModuleList()
-            cat_count = 0
-            for field_idx, spec in enumerate(self.demographic_specs):
-                if spec.kind == "categorical":
-                    size = len(spec.vocab or {"__UNK__": 0})
-                    self.demo_cat_tables.append(nn.Embedding(size, hidden_dim))
-                    self.cat_field_to_table[field_idx] = cat_count
-                    cat_count += 1
-        else:
-            self.demo_field_embed = None
-            self.demo_kind_embed = None
-            self.demo_numeric = None
-            self.demo_cat_tables = None
-
         # --- Label Prototypes & Node-Type Embeddings ---
         self.label_token = nn.Embedding(num_labels, hidden_dim)
         self.type_bias = nn.ParameterDict({
@@ -585,8 +779,13 @@ class PatientGraphModel(nn.Module):
                 use_image_features=self.use_image_features,
                 use_context=self.has_context,
                 ffn_mult=ffn_mult,
+                label_only=(self.label_only_final and (layer_idx == num_layers - 1)),
+                use_edge_type_bias=self.use_edge_type_bias,
+                use_gaussian_bias=self.use_gaussian_bias,
+                use_demo_corr=self.use_demo_corr,
+                use_label_corr=self.use_label_corr,
             )
-            for _ in range(num_layers)
+            for layer_idx in range(num_layers)
         ])
 
         # --- Output Classification Head (Read Out Directly from Label Nodes) ---
@@ -597,53 +796,15 @@ class PatientGraphModel(nn.Module):
             nn.Linear(hidden_dim, 1, bias=False),
         )
 
-        if initial_biases is not None:
-            bias_tensor = torch.tensor(initial_biases, dtype=torch.float32)
-        else:
-            bias_tensor = torch.zeros(num_labels, dtype=torch.float32)
-        self.output_bias = nn.Parameter(bias_tensor)
-
     def encode_demographics(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
-        field_idx = batch["demo_field_idx"].long()  # [B, N_d]
-        kind = batch["demo_kind"].long()  # [B, N_d]
-        num_value = batch["demo_num_value"].float()  # [B, N_d, 1]
-        cat_value = batch["demo_cat_value"].long()  # [B, N_d]
-        missing = batch["demo_missing"].float()  # [B, N_d, 1]
-
-        base = self.demo_field_embed(field_idx) + self.demo_kind_embed(kind)
-        value_embs = []
-        for i, spec in enumerate(self.demographic_specs):
-            if spec.kind == "numeric":
-                num_in = torch.cat([num_value[:, i, :], missing[:, i, :]], dim=-1)
-                value_embs.append(self.demo_numeric(num_in))
-            else:
-                value_embs.append(self.demo_cat_tables[self.cat_field_to_table[i]](cat_value[:, i]))
-
-        stacked = torch.stack(value_embs, dim=1)
-        return base + stacked + self.type_bias["demographic"]
+        return self._encode_demographic_tokens(batch) + self.type_bias["demographic"]
 
     def encode_patches(
         self, raw_images: torch.Tensor, image_mask: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        if raw_images.dim() == 4:
-            raw_images = raw_images.unsqueeze(1)
-        b, m, c, h, w = raw_images.shape
-
-        if image_mask is not None and not image_mask.all():
-            valid_imgs = raw_images[image_mask]
-            encoded_valid = self.patch_embed(valid_imgs) + self.type_bias["patch"]
-
-            out = torch.zeros(
-                (b, m, self.n_patches, self.hidden_dim),
-                device=raw_images.device,
-                dtype=encoded_valid.dtype,
-            )
-            out[image_mask] = encoded_valid
-            return out.reshape(b, m * self.n_patches, self.hidden_dim)
-
-        flat_imgs = raw_images.reshape(b * m, c, h, w)
-        encoded = self.patch_embed(flat_imgs) + self.type_bias["patch"]
-        return encoded.view(b, m * self.n_patches, self.hidden_dim)
+        return self._encode_patch_tokens(
+            raw_images, image_mask=image_mask, token_bias=self.type_bias["patch"]
+        )
 
     def forward(
         self,
@@ -694,11 +855,12 @@ class PatientGraphModel(nn.Module):
             type_chunks.append(
                 torch.full((n_patches_total,), self.node_type_to_id["patch"], dtype=torch.long, device=device)
             )
-            if m == 1:
-                patch_gaussian_bias = self.gaussian_bias
-            else:
-                block = torch.block_diag(*([self.gaussian_bias[0, 0]] * m))
-                patch_gaussian_bias = block.unsqueeze(0).unsqueeze(0)
+            if self.use_gaussian_bias:
+                if m == 1:
+                    patch_gaussian_bias = self.gaussian_bias
+                else:
+                    block = torch.block_diag(*([self.gaussian_bias[0, 0]] * m))
+                    patch_gaussian_bias = block.unsqueeze(0).unsqueeze(0)
 
         if self.has_context:
             demo_x = self.encode_demographics(batch)
@@ -733,8 +895,8 @@ class PatientGraphModel(nn.Module):
                 n_demo=n_demo,
                 n_labels=self.num_labels,
                 patch_gaussian_bias=patch_gaussian_bias,
-                demo_corr_matrix=self.demo_corr_matrix,
-                label_corr_matrix=self.label_corr_matrix,
+                demo_corr_matrix=self.demo_corr_matrix if self.use_demo_corr else None,
+                label_corr_matrix=self.label_corr_matrix if self.use_label_corr else None,
                 key_padding_mask=key_padding_mask,
                 return_attention=return_attention,
             )
@@ -764,6 +926,134 @@ class PatientGraphModel(nn.Module):
             return logits, label_out, patch_x
         if return_label_embeddings:
             return logits, label_out
+        if return_patch_tokens:
+            return logits, patch_x
+        return logits
+
+
+class LateFusionModel(_BaseMultimodalEncoder):
+    """
+    Matched late-fusion MLP baseline sharing the exact same patch tokenizer
+    (including RETFound KD compatibility) and demographic encoders as PatientGraphModel,
+    without cross-token self-attention or graph priors.
+    """
+
+    def __init__(
+        self,
+        num_labels: int,
+        demographic_specs: Sequence[DemographicSpec],
+        hidden_dim: int = 128,
+        num_layers: int = 3,
+        dropout: float = 0.1,
+        heads: int = 2,
+        initial_biases: Optional[Sequence[float]] = None,
+        use_context: bool = True,
+        use_image_features: bool = True,
+        image_size: int = 512,
+        patch_size: int = 32,
+        in_channels: int = 3,
+        image_encoder: str = "conv_stem",
+        ffn_mult: int = 2,
+        pretrained_encoder: bool = True,
+        freeze_image_backbone: bool = False,
+        grad_checkpointing: bool = False,
+        drop_path_rate: float = 0.0,
+        retfound_model_name: str = "hf-hub:bitfount/RETFound_MAE",
+        vit_small_model_name: str = "vit_small_patch16_384.augreg_in21k_ft_in1k",
+    ) -> None:
+        super().__init__()
+        del heads  # Accepted for uniform signature with PatientGraphModel.
+        self._init_multimodal_encoders(
+            num_labels=num_labels,
+            demographic_specs=demographic_specs,
+            hidden_dim=hidden_dim,
+            dropout=dropout,
+            initial_biases=initial_biases,
+            use_context=use_context,
+            use_image_features=use_image_features,
+            image_size=image_size,
+            patch_size=patch_size,
+            in_channels=in_channels,
+            image_encoder=image_encoder,
+            pretrained_encoder=pretrained_encoder,
+            freeze_image_backbone=freeze_image_backbone,
+            grad_checkpointing=grad_checkpointing,
+            drop_path_rate=drop_path_rate,
+            retfound_model_name=retfound_model_name,
+            vit_small_model_name=vit_small_model_name,
+        )
+
+        if self.has_context:
+            n_demo = len(self.demographic_specs)
+            self.ctx_proj: Optional[nn.Module] = nn.Sequential(
+                nn.Flatten(start_dim=1),
+                nn.LayerNorm(n_demo * hidden_dim),
+                nn.Linear(n_demo * hidden_dim, hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+            )
+        else:
+            self.ctx_proj = None
+
+        fused_dim = (hidden_dim if self.use_image_features else 0) + (
+            hidden_dim if self.has_context else 0
+        )
+        mlp_width = hidden_dim * max(ffn_mult, 1)
+        mlp_layers: List[nn.Module] = []
+        cur_dim = fused_dim
+        for _ in range(max(num_layers - 1, 1)):
+            mlp_layers.extend([
+                nn.Linear(cur_dim, mlp_width),
+                nn.LayerNorm(mlp_width),
+                nn.GELU(),
+                nn.Dropout(dropout),
+            ])
+            cur_dim = mlp_width
+        mlp_layers.append(nn.Linear(cur_dim, num_labels, bias=False))
+        self.classifier = nn.Sequential(*mlp_layers)
+
+    def encode_demographics(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
+        return self._encode_demographic_tokens(batch)
+
+    def encode_patches(
+        self, raw_images: torch.Tensor, image_mask: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        return self._encode_patch_tokens(raw_images, image_mask=image_mask)
+
+    def forward(
+        self,
+        batch: Dict[str, torch.Tensor],
+        return_patch_tokens: bool = False,
+        **kwargs: Any,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]:
+        del kwargs
+        features: List[torch.Tensor] = []
+        patch_x: Optional[torch.Tensor] = None
+
+        if self.use_image_features:
+            raw_images = batch["raw_images"]
+            image_mask = batch.get("image_mask")
+            patch_x = self.encode_patches(raw_images, image_mask=image_mask)
+            if image_mask is not None and not image_mask.all():
+                bsz = patch_x.shape[0]
+                patch_mask = (
+                    image_mask.unsqueeze(-1)
+                    .expand(-1, -1, self.n_patches)
+                    .reshape(bsz, -1, 1)
+                    .to(dtype=patch_x.dtype)
+                )
+                img_feat = (patch_x * patch_mask).sum(dim=1) / patch_mask.sum(dim=1).clamp(min=1.0)
+            else:
+                img_feat = patch_x.mean(dim=1)
+            features.append(img_feat)
+
+        if self.has_context:
+            demo_x = self.encode_demographics(batch)
+            assert self.ctx_proj is not None
+            features.append(self.ctx_proj(demo_x))
+
+        fused = features[0] if len(features) == 1 else torch.cat(features, dim=-1)
+        logits = self.classifier(fused) + self.output_bias
         if return_patch_tokens:
             return logits, patch_x
         return logits
