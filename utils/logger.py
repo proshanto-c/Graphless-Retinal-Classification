@@ -34,6 +34,13 @@ def start_wandb_run(
     if not is_wandb_enabled(use_wandb=True, mode=mode):
         return None
 
+    wandb_dir = Path(output_dir).resolve()
+    if os.name == "nt":
+        # Keep room for W&B's <dir>\wandb\run-...\tmp\code subdirectories under Windows MAX_PATH (260).
+        while len(str(wandb_dir)) > 160 and wandb_dir.parent != wandb_dir:
+            wandb_dir = wandb_dir.parent
+    wandb_dir.mkdir(parents=True, exist_ok=True)
+
     run = wandb.init(
         project=project,
         entity=entity,
@@ -41,7 +48,7 @@ def start_wandb_run(
         group=group,
         tags=tags,
         mode=mode,
-        dir=str(output_dir),
+        dir=str(wandb_dir),
         reinit=True,
         config=config,
     )

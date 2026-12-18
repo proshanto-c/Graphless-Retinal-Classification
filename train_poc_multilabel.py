@@ -103,6 +103,7 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--drop-path-rate", type=float, default=0.0, help="Stochastic depth DropPath rate for pretrained ViT backbones (e.g. 0.1).")
     p.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay (e.g. 0.05 for stronger ViT regularization; 1D norms/biases/pos_embed are exempted).")
     p.add_argument("--fundus-aug", action="store_true", help="Enable pixel-aligned fundus augmentations (ColorJitter, mild GaussianBlur, RandomErasing) compatible with cached spatial KD.")
+    p.add_argument("--hflip", action=argparse.BooleanOptionalAction, default=True, help="Enable synchronized horizontal flip (OD<->OS) during training (use --no-hflip to disable).")
     p.add_argument("--ema-decay", type=float, default=0.0, help="Optional EMA decay for model weights (e.g. 0.995; 0 disables).")
     p.add_argument("--max-grad-norm", type=float, default=None, help="Optional gradient norm clip (defaults to 1.0 for pretrained ViT encoders, disabled otherwise).")
     p.add_argument("--num-layers", type=int, default=3)
@@ -541,6 +542,7 @@ def main() -> None:
         or abs(args.weight_decay - 0.01) > 1e-12
     )
     reg_suffix = "_reg" if has_reg else ""
+    hflip_suffix = "" if args.hflip else "_nohflip"
     if args.teacher_model is not None:
         kd_suffix = f"_kd_raw_{args.teacher_model}"
     elif args.teacher_checkpoint is not None:
@@ -548,9 +550,9 @@ def main() -> None:
     else:
         kd_suffix = ""
     default_run_dir = (
-        f"poc_multilabel_sdpa_{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}_{args.modality}_{args.seed}"
+        f"poc_multilabel_sdpa_{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}_{args.modality}_{args.seed}"
         if is_pretrained_vit
-        else f"poc_multilabel_sdpa_{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}_{args.modality}_{args.seed}"
+        else f"poc_multilabel_sdpa_{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}_{args.modality}_{args.seed}"
     )
     output_dir = (args.output_dir or (root / "runs" / default_run_dir)).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -565,7 +567,7 @@ def main() -> None:
     print("===================================================================")
     print(f"Modality: {args.modality} (use_image={use_image_features}, use_context={use_context})")
     print(f"Image Encoder: {args.image_encoder} | Image: {args.image_size}x{args.image_size} | Patch: {args.patch_size} | AspectPreserve: {aspect_preserve} | GradCkpt: {grad_checkpointing}")
-    print(f"Regularization: drop_path={args.drop_path_rate}, weight_decay={args.weight_decay}, fundus_aug={args.fundus_aug}, ema_decay={args.ema_decay}")
+    print(f"Regularization: drop_path={args.drop_path_rate}, weight_decay={args.weight_decay}, fundus_aug={args.fundus_aug}, hflip={args.hflip}, ema_decay={args.ema_decay}")
     print(f"Hyperparams: hidden_dim={args.hidden_dim}, dropout={args.dropout}, lr={args.lr}, layers={args.num_layers}, heads={args.heads}")
     print(f"Batch size: {args.batch_size} | Epochs={args.epochs} | AMP={amp_enabled}")
     print(f"Prepared dir: {prepared_dir}")
@@ -648,7 +650,7 @@ def main() -> None:
         validate_paths=False,
         transform=train_transform if use_image_features else None,
         return_sample_meta=use_kd,
-        random_hflip=bool(use_image_features),
+        random_hflip=bool(use_image_features and args.hflip),
         **dataset_kwargs,
     )
     val_dataset = BRSETGraphDataset(
@@ -906,6 +908,7 @@ def main() -> None:
         "drop_path_rate": args.drop_path_rate,
         "weight_decay": args.weight_decay,
         "fundus_aug": bool(args.fundus_aug),
+        "hflip": bool(args.hflip),
         "ema_decay": args.ema_decay,
         "max_grad_norm": max_grad_norm,
         "teacher_checkpoint": str(args.teacher_checkpoint) if args.teacher_checkpoint is not None else None,
@@ -935,9 +938,9 @@ def main() -> None:
     write_json(output_dir / "run_config.json", run_config)
 
     default_wandb_name = (
-        f"poc_multilabel_{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}_{args.modality}_seed{args.seed}"
+        f"poc_multilabel_{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}_{args.modality}_seed{args.seed}"
         if is_pretrained_vit
-        else f"poc_multilabel_{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}_{args.modality}_seed{args.seed}"
+        else f"poc_multilabel_{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}_{args.modality}_seed{args.seed}"
     )
     wandb_run_name = args.wandb_run_name or default_wandb_name
     wandb_run = start_wandb_run(
