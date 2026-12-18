@@ -41,7 +41,7 @@ except ImportError:
     wandb = None
 
 from data_functions.BRSETGraphDataset import BRSETGraphDataset
-from gnn.patientgraphmodel import LateFusionModel, PatientGraphModel
+from gnn.patientgraphmodel import LateFusionModel, PatientGraphModel, Query2LabelModel
 from utils.data_functions import LetterboxSquareResize, calculate_positive_weights, create_dataloader
 from utils.feature_engineering import (
     fit_demographic_specs,
@@ -93,7 +93,7 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--eval-only", action="store_true", help="Skip training and evaluate the saved best checkpoint.")
 
     # Architecture, SDPA Ablations, Modality & Vision Patchification
-    p.add_argument("--architecture", type=str, default="sdpa", choices=["sdpa", "late_fusion_mlp"], help="Multimodal model architecture ('sdpa' or matched 'late_fusion_mlp' baseline).")
+    p.add_argument("--architecture", type=str, default="sdpa", choices=["sdpa", "late_fusion_mlp", "query2label"], help="Multimodal model architecture ('sdpa', matched 'late_fusion_mlp', or 'query2label' cross-attention baseline).")
     p.add_argument("--label-only-final", action=argparse.BooleanOptionalAction, default=True, help="Query only label tokens in the final SDPA layer (use --no-label-only-final for full N^2 last layer).")
     p.add_argument("--edge-type-bias", action=argparse.BooleanOptionalAction, default=True, help="Enable learnable pairwise node-type attention bias in SDPA layers.")
     p.add_argument("--gaussian-bias", action=argparse.BooleanOptionalAction, default=True, help="Enable 2D Gaussian spatial patch prior in SDPA layers.")
@@ -519,6 +519,8 @@ def main() -> None:
 
     if args.teacher_checkpoint is not None and args.teacher_model is not None:
         raise ValueError("Specify either --teacher-checkpoint or --teacher-model, not both.")
+    if args.teacher_model is not None and not use_image_features:
+        raise ValueError("--teacher-model feature distillation requires image features (use --modality img_ctx or image_only).")
     aspect_preserve = bool(args.aspect_preserve) if args.aspect_preserve is not None else (args.image_size > 512)
     grad_checkpointing = bool(
         args.grad_checkpointing
@@ -568,21 +570,59 @@ def main() -> None:
     if args.architecture == "sdpa":
         if not args.label_only_final:
             ablation_tags.append("nolof")
-        if not args.edge_type_bias:
-            ablation_tags.append("noetb")
-        if not args.gaussian_bias:
-            ablation_tags.append("nogb")
-        if not args.demo_corr:
-            ablation_tags.append("nodc")
-        if not args.label_corr:
-            ablation_tags.append("nolc")
+        if (
+            not args.edge_type_bias
+            and not args.gaussian_bias
+            and not args.demo_corr
+            and not args.label_corr
+        ):
+            ablation_tags.append("nopriors")
+        else:
+            if not args.edge_type_bias:
+                ablation_tags.append("noetb")
+            if not args.gaussian_bias:
+                ablation_tags.append("nogb")
+            if not args.demo_corr:
+                ablation_tags.append("nodc")
+            if not args.label_corr:
+                ablation_tags.append("nolc")
     ablation_suffix = ("_" + "_".join(ablation_tags)) if ablation_tags else ""
-    arch_slug = "sdpa" if args.architecture == "sdpa" else "late_mlp"
-    default_run_dir = (
-        f"poc_multilabel_{arch_slug}_{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}{ablation_suffix}_{args.modality}_{args.seed}"
-        if is_pretrained_vit
-        else f"poc_multilabel_{arch_slug}_{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}{ablation_suffix}_{args.modality}_{args.seed}"
-    )
+    arch_slug_map = {
+        "sdpa": "sdpa",
+        "late_fusion_mlp": "late_mlp",
+        "query2label": "q2l",
+    }
+    arch_family_map = {
+        "sdpa": "fully_connected_sdpa",
+        "late_fusion_mlp": "late_fusion_mlp",
+        "query2label": "query2label",
+    }
+    arch_banner_map = {
+        "sdpa": "FULLY-CONNECTED SDPA",
+        "late_fusion_mlp": "LATE-FUSION MLP",
+        "query2label": "QUERY2LABEL CROSS-ATTENTION",
+    }
+    wandb_group_map = {
+        "sdpa": "PoC-Multilabel-SDPA",
+        "late_fusion_mlp": "PoC-Multilabel-LateMLP",
+        "query2label": "PoC-Multilabel-Query2Label",
+    }
+    arch_wandb_prefix_map = {
+        "sdpa": "",
+        "late_fusion_mlp": "late_mlp_",
+        "query2label": "q2l_",
+    }
+    arch_slug = arch_slug_map[args.architecture]
+    arch_family_id = arch_family_map[args.architecture]
+    arch_banner = arch_banner_map[args.architecture]
+    if use_image_features:
+        default_run_dir = (
+            f"poc_multilabel_{arch_slug}_{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}{ablation_suffix}_{args.modality}_{args.seed}"
+            if is_pretrained_vit
+            else f"poc_multilabel_{arch_slug}_{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}{ablation_suffix}_{args.modality}_{args.seed}"
+        )
+    else:
+        default_run_dir = f"poc_multilabel_{arch_slug}_ctx_only{reg_suffix}{ablation_suffix}_{args.seed}"
     output_dir = (args.output_dir or (root / "runs" / default_run_dir)).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -590,10 +630,10 @@ def main() -> None:
     device = select_device(args.device)
     amp_enabled = (not args.no_amp) and device.type == "cuda"
 
-    arch_banner = "FULLY-CONNECTED SDPA" if args.architecture == "sdpa" else "LATE-FUSION MLP"
+    encoder_banner = args.image_encoder.upper() if use_image_features else "TABULAR_ONLY"
     print_runtime(device)
     print("===================================================================")
-    print(f" POC MULTILABEL TRAINING: {arch_banner} + {args.image_encoder.upper()}")
+    print(f" POC MULTILABEL TRAINING: {arch_banner} + {encoder_banner}")
     print("===================================================================")
     print(f"Architecture: {args.architecture} | Modality: {args.modality} (use_image={use_image_features}, use_context={use_context})")
     if args.architecture == "sdpa":
@@ -601,7 +641,10 @@ def main() -> None:
             f"SDPA Structure: label_only_final={args.label_only_final}, edge_type_bias={args.edge_type_bias}, "
             f"gaussian_bias={args.gaussian_bias}, demo_corr={args.demo_corr}, label_corr={args.label_corr}"
         )
-    print(f"Image Encoder: {args.image_encoder} | Image: {args.image_size}x{args.image_size} | Patch: {args.patch_size} | AspectPreserve: {aspect_preserve} | GradCkpt: {grad_checkpointing}")
+    if use_image_features:
+        print(f"Image Encoder: {args.image_encoder} | Image: {args.image_size}x{args.image_size} | Patch: {args.patch_size} | AspectPreserve: {aspect_preserve} | GradCkpt: {grad_checkpointing}")
+    else:
+        print("Image Encoder: disabled (ctx_only tabular mode)")
     print(f"Regularization: drop_path={args.drop_path_rate}, weight_decay={args.weight_decay}, fundus_aug={args.fundus_aug}, hflip={args.hflip}, ema_decay={args.ema_decay}")
     print(f"Hyperparams: hidden_dim={args.hidden_dim}, dropout={args.dropout}, lr={args.lr}, layers={args.num_layers}, heads={args.heads}")
     print(f"Batch size: {args.batch_size} | Epochs={args.epochs} | AMP={amp_enabled}")
@@ -823,6 +866,8 @@ def main() -> None:
     )
     if args.architecture == "late_fusion_mlp":
         model = LateFusionModel(**common_model_kwargs).to(device)
+    elif args.architecture == "query2label":
+        model = Query2LabelModel(**common_model_kwargs).to(device)
     else:
         model = PatientGraphModel(
             **common_model_kwargs,
@@ -853,6 +898,10 @@ def main() -> None:
     if args.architecture == "late_fusion_mlp":
         print(
             f"  • Late-Fusion MLP: {n_patch_nodes} patches (mean-pooled) + {n_demo_nodes} patient vars -> {n_label_nodes} outputs"
+        )
+    elif args.architecture == "query2label":
+        print(
+            f"  • Query2Label Decoder: {n_label_nodes} label queries -> {n_patch_nodes} patches + {n_demo_nodes} patient vars memory"
         )
     else:
         final_note = " (final layer: label-only queries)" if args.label_only_final else ""
@@ -939,13 +988,12 @@ def main() -> None:
     pos_embed_kind = (
         f"{args.image_encoder}_pretrained_2d" if is_pretrained_vit else "2d_sincos_learnable"
     )
-    arch_family_id = "fully_connected_sdpa" if args.architecture == "sdpa" else "late_fusion_mlp"
     run_config = {
         "experiment": f"poc_multilabel_{args.modality}",
         "arch_family": args.architecture,
-        "architecture": f"{arch_family_id}_{args.image_encoder}",
-        "image_encoder": args.image_encoder,
-        "patch_pos_embed": pos_embed_kind,
+        "architecture": f"{arch_family_id}_{args.image_encoder}" if use_image_features else f"{arch_family_id}_ctx_only",
+        "image_encoder": args.image_encoder if use_image_features else None,
+        "patch_pos_embed": pos_embed_kind if use_image_features else None,
         "label_only_final": bool(args.label_only_final) if args.architecture == "sdpa" else None,
         "use_edge_type_bias": bool(args.edge_type_bias) if args.architecture == "sdpa" else None,
         "use_gaussian_bias": bool(args.gaussian_bias) if args.architecture == "sdpa" else None,
@@ -989,7 +1037,7 @@ def main() -> None:
         "image_dir": str(image_dir),
         "norm_mean": mean,
         "norm_std": std,
-        "n_patches": raw_model.n_patches,
+        "n_patches": raw_model.n_patches if use_image_features else 0,
         "n_patient_vars": len(demo_columns),
         "demo_columns": demo_columns,
         "demo_specs": [ds.__dict__ for ds in demo_specs],
@@ -999,12 +1047,15 @@ def main() -> None:
     }
     write_json(output_dir / "run_config.json", run_config)
 
-    arch_wandb_prefix = "" if args.architecture == "sdpa" else "late_mlp_"
-    default_wandb_name = (
-        f"poc_multilabel_{arch_wandb_prefix}{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}{ablation_suffix}_{args.modality}_seed{args.seed}"
-        if is_pretrained_vit
-        else f"poc_multilabel_{arch_wandb_prefix}{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}{ablation_suffix}_{args.modality}_seed{args.seed}"
-    )
+    arch_wandb_prefix = arch_wandb_prefix_map[args.architecture]
+    if use_image_features:
+        default_wandb_name = (
+            f"poc_multilabel_{arch_wandb_prefix}{args.image_encoder}_img{args.image_size}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}{ablation_suffix}_{args.modality}_seed{args.seed}"
+            if is_pretrained_vit
+            else f"poc_multilabel_{arch_wandb_prefix}{args.image_encoder}_p{args.patch_size}{lb_suffix}{kd_suffix}{reg_suffix}{hflip_suffix}{ablation_suffix}_{args.modality}_seed{args.seed}"
+        )
+    else:
+        default_wandb_name = f"poc_multilabel_{arch_wandb_prefix}ctx_only{reg_suffix}{ablation_suffix}_seed{args.seed}"
     wandb_run_name = args.wandb_run_name or default_wandb_name
     wandb_run = start_wandb_run(
         project=args.wandb_project,
@@ -1012,8 +1063,8 @@ def main() -> None:
         config=run_config,
         output_dir=output_dir,
         entity=args.wandb_entity,
-        group="PoC-Multilabel-SDPA" if args.architecture == "sdpa" else "PoC-Multilabel-LateMLP",
-        tags=["poc", "multilabel", arch_family_id, args.image_encoder, args.modality],
+        group=wandb_group_map[args.architecture],
+        tags=["poc", "multilabel", arch_family_id, (args.image_encoder if use_image_features else "tabular_only"), args.modality],
         mode=args.wandb_mode,
     )
 

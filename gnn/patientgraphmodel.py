@@ -1057,3 +1057,154 @@ class LateFusionModel(_BaseMultimodalEncoder):
         if return_patch_tokens:
             return logits, patch_x
         return logits
+
+
+class Query2LabelModel(_BaseMultimodalEncoder):
+    """
+    Matched Query2Label-style cross-attention Transformer decoder baseline sharing
+    the exact same patch tokenizer (including RETFound KD compatibility) and
+    demographic encoders, without pairwise edge biases or full N^2 self-attention
+    across all patch/demographic tokens.
+    """
+
+    def __init__(
+        self,
+        num_labels: int,
+        demographic_specs: Sequence[DemographicSpec],
+        hidden_dim: int = 128,
+        num_layers: int = 3,
+        dropout: float = 0.1,
+        heads: int = 2,
+        initial_biases: Optional[Sequence[float]] = None,
+        use_context: bool = True,
+        use_image_features: bool = True,
+        image_size: int = 512,
+        patch_size: int = 32,
+        in_channels: int = 3,
+        image_encoder: str = "conv_stem",
+        ffn_mult: int = 2,
+        pretrained_encoder: bool = True,
+        freeze_image_backbone: bool = False,
+        grad_checkpointing: bool = False,
+        drop_path_rate: float = 0.0,
+        retfound_model_name: str = "hf-hub:bitfount/RETFound_MAE",
+        vit_small_model_name: str = "vit_small_patch16_384.augreg_in21k_ft_in1k",
+    ) -> None:
+        super().__init__()
+        if hidden_dim % heads != 0:
+            raise ValueError(
+                f"Query2LabelModel requires hidden_dim ({hidden_dim}) divisible by heads ({heads})."
+            )
+        self._init_multimodal_encoders(
+            num_labels=num_labels,
+            demographic_specs=demographic_specs,
+            hidden_dim=hidden_dim,
+            dropout=dropout,
+            initial_biases=initial_biases,
+            use_context=use_context,
+            use_image_features=use_image_features,
+            image_size=image_size,
+            patch_size=patch_size,
+            in_channels=in_channels,
+            image_encoder=image_encoder,
+            pretrained_encoder=pretrained_encoder,
+            freeze_image_backbone=freeze_image_backbone,
+            grad_checkpointing=grad_checkpointing,
+            drop_path_rate=drop_path_rate,
+            retfound_model_name=retfound_model_name,
+            vit_small_model_name=vit_small_model_name,
+        )
+
+        self.label_token = nn.Embedding(num_labels, hidden_dim)
+        self.decoder_layers = nn.ModuleList([
+            nn.TransformerDecoderLayer(
+                d_model=hidden_dim,
+                nhead=heads,
+                dim_feedforward=hidden_dim * max(ffn_mult, 1),
+                dropout=dropout,
+                activation="gelu",
+                batch_first=True,
+                norm_first=False,
+            )
+            for _ in range(num_layers)
+        ])
+        self.label_head = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1, bias=False),
+        )
+
+    def encode_demographics(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
+        return self._encode_demographic_tokens(batch)
+
+    def encode_patches(
+        self, raw_images: torch.Tensor, image_mask: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        return self._encode_patch_tokens(raw_images, image_mask=image_mask)
+
+    def forward(
+        self,
+        batch: Dict[str, torch.Tensor],
+        return_label_embeddings: bool = False,
+        return_patch_tokens: bool = False,
+        **kwargs: Any,
+    ) -> Union[torch.Tensor, Tuple[Any, ...]]:
+        del kwargs
+        if "y" in batch:
+            batch_size = batch["y"].shape[0]
+            device = batch["y"].device
+        elif "raw_images" in batch:
+            batch_size = batch["raw_images"].shape[0]
+            device = batch["raw_images"].device
+        else:
+            batch_size = batch["demo_field_idx"].shape[0]
+            device = batch["demo_field_idx"].device
+
+        memory_chunks: List[torch.Tensor] = []
+        pad_mask_chunks: List[torch.Tensor] = []
+        has_padding = False
+        patch_x: Optional[torch.Tensor] = None
+
+        if self.use_image_features:
+            raw_images = batch["raw_images"]
+            image_mask = batch.get("image_mask")
+            patch_x = self.encode_patches(raw_images, image_mask=image_mask)
+            memory_chunks.append(patch_x)
+            if image_mask is not None and not image_mask.all():
+                has_padding = True
+                pad_mask_chunks.append(
+                    ~image_mask.unsqueeze(-1).expand(-1, -1, self.n_patches).reshape(batch_size, -1)
+                )
+            else:
+                pad_mask_chunks.append(
+                    torch.zeros((batch_size, patch_x.shape[1]), dtype=torch.bool, device=device)
+                )
+
+        if self.has_context:
+            demo_x = self.encode_demographics(batch)
+            memory_chunks.append(demo_x)
+            pad_mask_chunks.append(
+                torch.zeros((batch_size, demo_x.shape[1]), dtype=torch.bool, device=device)
+            )
+
+        memory = memory_chunks[0] if len(memory_chunks) == 1 else torch.cat(memory_chunks, dim=1)
+        mem_pad_mask = (
+            (pad_mask_chunks[0] if len(pad_mask_chunks) == 1 else torch.cat(pad_mask_chunks, dim=1))
+            if has_padding
+            else None
+        )
+
+        label_idx = torch.arange(self.num_labels, dtype=torch.long, device=device)
+        tgt = self.label_token(label_idx).unsqueeze(0).expand(batch_size, -1, -1)
+        for layer in self.decoder_layers:
+            tgt = layer(tgt, memory, memory_key_padding_mask=mem_pad_mask)
+
+        logits = self.label_head(tgt).squeeze(-1) + self.output_bias
+        if return_label_embeddings and return_patch_tokens:
+            return logits, tgt, patch_x
+        if return_label_embeddings:
+            return logits, tgt
+        if return_patch_tokens:
+            return logits, patch_x
+        return logits
