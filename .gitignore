@@ -57,6 +57,7 @@ README.md
 !submit_final_models.sh
 !train_poc_multilabel.py
 !run_phase2_ablations.py
+!eval_cohort_faithfulness.py
 
 # 8. Core Model Architecture & Shared Utilities
 !gnn/
