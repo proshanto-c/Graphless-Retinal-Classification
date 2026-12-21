@@ -41,7 +41,12 @@ except ImportError:
     wandb = None
 
 from data_functions.BRSETGraphDataset import BRSETGraphDataset
-from gnn.patientgraphmodel import LateFusionModel, PatientGraphModel, Query2LabelModel
+from gnn.patientgraphmodel import (
+    LateFusionModel,
+    PatientGraphModel,
+    Query2LabelModel,
+    UnifiedMultimodalGraphTransformer,
+)
 from utils.data_functions import LetterboxSquareResize, calculate_positive_weights, create_dataloader
 from utils.feature_engineering import (
     fit_demographic_specs,
@@ -93,7 +98,8 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--eval-only", action="store_true", help="Skip training and evaluate the saved best checkpoint.")
 
     # Architecture, SDPA Ablations, Modality & Vision Patchification
-    p.add_argument("--architecture", type=str, default="sdpa", choices=["sdpa", "late_fusion_mlp", "query2label"], help="Multimodal model architecture ('sdpa', matched 'late_fusion_mlp', or 'query2label' cross-attention baseline).")
+    p.add_argument("--architecture", type=str, default="sdpa", choices=["sdpa", "late_fusion_mlp", "query2label", "unified_vit"], help="Multimodal model architecture ('sdpa', matched 'late_fusion_mlp', 'query2label', or 'unified_vit' L-layer multimodal graph transformer).")
+    p.add_argument("--fusion-start-layer", type=int, default=0, help="First ViT block where clinical/label tokens enter unified_vit (0 = all layers, e.g. 9 = final 3 blocks).")
     p.add_argument("--label-only-final", action=argparse.BooleanOptionalAction, default=True, help="Query only label tokens in the final SDPA layer (use --no-label-only-final for full N^2 last layer).")
     p.add_argument("--edge-type-bias", action=argparse.BooleanOptionalAction, default=True, help="Enable learnable pairwise node-type attention bias in SDPA layers.")
     p.add_argument("--gaussian-bias", action=argparse.BooleanOptionalAction, default=True, help="Enable 2D Gaussian spatial patch prior in SDPA layers.")
@@ -521,6 +527,10 @@ def main() -> None:
         raise ValueError("Specify either --teacher-checkpoint or --teacher-model, not both.")
     if args.teacher_model is not None and not use_image_features:
         raise ValueError("--teacher-model feature distillation requires image features (use --modality img_ctx or image_only).")
+    if args.fusion_start_layer < 0:
+        raise ValueError(f"--fusion-start-layer must be >= 0, got {args.fusion_start_layer}.")
+    if args.architecture == "unified_vit" and (not use_image_features or args.image_encoder not in ("vit_small_patch16", "retfound_mae")):
+        raise ValueError("--architecture unified_vit requires image features (--modality img_ctx or image_only) and a pretrained ViT encoder ('vit_small_patch16' or 'retfound_mae').")
     aspect_preserve = bool(args.aspect_preserve) if args.aspect_preserve is not None else (args.image_size > 512)
     grad_checkpointing = bool(
         args.grad_checkpointing
@@ -566,8 +576,11 @@ def main() -> None:
         kd_suffix = "_kd"
     else:
         kd_suffix = ""
+    has_graph_priors = args.architecture in ("sdpa", "unified_vit")
     ablation_tags = []
-    if args.architecture == "sdpa":
+    if has_graph_priors:
+        if args.architecture == "unified_vit" and args.fusion_start_layer > 0:
+            ablation_tags.append(f"f{args.fusion_start_layer}")
         if not args.label_only_final:
             ablation_tags.append("nolof")
         if (
@@ -591,26 +604,31 @@ def main() -> None:
         "sdpa": "sdpa",
         "late_fusion_mlp": "late_mlp",
         "query2label": "q2l",
+        "unified_vit": "uvit",
     }
     arch_family_map = {
         "sdpa": "fully_connected_sdpa",
         "late_fusion_mlp": "late_fusion_mlp",
         "query2label": "query2label",
+        "unified_vit": "unified_multimodal_vit",
     }
     arch_banner_map = {
         "sdpa": "FULLY-CONNECTED SDPA",
         "late_fusion_mlp": "LATE-FUSION MLP",
         "query2label": "QUERY2LABEL CROSS-ATTENTION",
+        "unified_vit": "UNIFIED MULTIMODAL GRAPH TRANSFORMER",
     }
     wandb_group_map = {
         "sdpa": "PoC-Multilabel-SDPA",
         "late_fusion_mlp": "PoC-Multilabel-LateMLP",
         "query2label": "PoC-Multilabel-Query2Label",
+        "unified_vit": "PoC-Multilabel-UnifiedViT",
     }
     arch_wandb_prefix_map = {
         "sdpa": "",
         "late_fusion_mlp": "late_mlp_",
         "query2label": "q2l_",
+        "unified_vit": "uvit_",
     }
     arch_slug = arch_slug_map[args.architecture]
     arch_family_id = arch_family_map[args.architecture]
@@ -636,10 +654,11 @@ def main() -> None:
     print(f" POC MULTILABEL TRAINING: {arch_banner} + {encoder_banner}")
     print("===================================================================")
     print(f"Architecture: {args.architecture} | Modality: {args.modality} (use_image={use_image_features}, use_context={use_context})")
-    if args.architecture == "sdpa":
+    if has_graph_priors:
+        extra_fs = f", fusion_start_layer={args.fusion_start_layer}" if args.architecture == "unified_vit" else ""
         print(
-            f"SDPA Structure: label_only_final={args.label_only_final}, edge_type_bias={args.edge_type_bias}, "
-            f"gaussian_bias={args.gaussian_bias}, demo_corr={args.demo_corr}, label_corr={args.label_corr}"
+            f"Graph Structure: label_only_final={args.label_only_final}, edge_type_bias={args.edge_type_bias}, "
+            f"gaussian_bias={args.gaussian_bias}, demo_corr={args.demo_corr}, label_corr={args.label_corr}{extra_fs}"
         )
     if use_image_features:
         print(f"Image Encoder: {args.image_encoder} | Image: {args.image_size}x{args.image_size} | Patch: {args.patch_size} | AspectPreserve: {aspect_preserve} | GradCkpt: {grad_checkpointing}")
@@ -868,6 +887,18 @@ def main() -> None:
         model = LateFusionModel(**common_model_kwargs).to(device)
     elif args.architecture == "query2label":
         model = Query2LabelModel(**common_model_kwargs).to(device)
+    elif args.architecture == "unified_vit":
+        model = UnifiedMultimodalGraphTransformer(
+            **common_model_kwargs,
+            demo_corr_matrix=train_dataset.demo_corr_matrix,
+            label_corr_matrix=train_dataset.label_corr_matrix,
+            label_only_final=args.label_only_final,
+            use_edge_type_bias=args.edge_type_bias,
+            use_gaussian_bias=args.gaussian_bias,
+            use_demo_corr=args.demo_corr,
+            use_label_corr=args.label_corr,
+            fusion_start_layer=args.fusion_start_layer,
+        ).to(device)
     else:
         model = PatientGraphModel(
             **common_model_kwargs,
@@ -903,6 +934,17 @@ def main() -> None:
         print(
             f"  • Query2Label Decoder: {n_label_nodes} label queries -> {n_patch_nodes} patches + {n_demo_nodes} patient vars memory"
         )
+    elif args.architecture == "unified_vit":
+        final_note = " (final layer: label-only queries)" if args.label_only_final else ""
+        fusion_note = (
+            f"fusion_start={raw_model.fusion_start_layer}/{raw_model.depth}"
+            if raw_model.fusion_start_layer > 0
+            else f"all {raw_model.depth} layers multimodal"
+        )
+        print(
+            f"  • Unified Multimodal Graph Transformer: {raw_model.depth} layers ({fusion_note}) | dim={raw_model.hidden_dim} | heads={raw_model.num_heads} | "
+            f"{n_patch_nodes} patches + {n_demo_nodes} patient vars + {n_label_nodes} labels = {n_total_nodes} nodes{final_note}"
+        )
     else:
         final_note = " (final layer: label-only queries)" if args.label_only_final else ""
         print(
@@ -912,19 +954,23 @@ def main() -> None:
 
     kd_patch_proj = None
     if kd_teacher_cache is not None and kd_teacher_cache.get("mode") == "raw_features":
-        kd_patch_proj = nn.Linear(args.hidden_dim, int(kd_teacher_cache["teacher_dim"])).to(device)
+        patch_tok_dim = int(getattr(raw_model, "patch_token_dim", raw_model.hidden_dim))
+        kd_patch_proj = nn.Linear(patch_tok_dim, int(kd_teacher_cache["teacher_dim"])).to(device)
 
     criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     default_bb_mult = 0.1 if args.image_encoder == "retfound_mae" else 0.3
     backbone_lr = args.backbone_lr if args.backbone_lr is not None else (args.lr * default_bb_mult)
-    no_decay_tokens = ("pos_embed", "cls_token", "output_bias", "type_bias", "label_token", "edge_type_bias")
+    no_decay_tokens = ("pos_embed", "cls_token", "output_bias", "type_bias", "label_token", "edge_type_bias", "bias_scale")
 
     def _is_no_decay(name: str, param: torch.Tensor) -> bool:
         return param.ndim <= 1 or name.endswith(".bias") or any(tok in name for tok in no_decay_tokens)
 
     backbone_lr_group_idx = None
-    if is_pretrained_vit and use_image_features and not args.freeze_backbone:
-        backbone_ids = {id(p) for p in raw_model.patch_embed.backbone.parameters()}
+    backbone_mod = getattr(raw_model, "backbone", None)
+    if backbone_mod is None and getattr(raw_model, "patch_embed", None) is not None:
+        backbone_mod = getattr(raw_model.patch_embed, "backbone", None)
+    if is_pretrained_vit and use_image_features and not args.freeze_backbone and backbone_mod is not None:
+        backbone_ids = {id(p) for p in backbone_mod.parameters()}
         head_decay, head_no_decay = [], []
         bb_decay, bb_no_decay = [], []
         for name, p in raw_model.named_parameters():
@@ -994,19 +1040,20 @@ def main() -> None:
         "architecture": f"{arch_family_id}_{args.image_encoder}" if use_image_features else f"{arch_family_id}_ctx_only",
         "image_encoder": args.image_encoder if use_image_features else None,
         "patch_pos_embed": pos_embed_kind if use_image_features else None,
-        "label_only_final": bool(args.label_only_final) if args.architecture == "sdpa" else None,
-        "use_edge_type_bias": bool(args.edge_type_bias) if args.architecture == "sdpa" else None,
-        "use_gaussian_bias": bool(args.gaussian_bias) if args.architecture == "sdpa" else None,
-        "use_demo_corr": bool(args.demo_corr) if args.architecture == "sdpa" else None,
-        "use_label_corr": bool(args.label_corr) if args.architecture == "sdpa" else None,
+        "label_only_final": bool(args.label_only_final) if has_graph_priors else None,
+        "fusion_start_layer": int(args.fusion_start_layer) if args.architecture == "unified_vit" else None,
+        "use_edge_type_bias": bool(args.edge_type_bias) if has_graph_priors else None,
+        "use_gaussian_bias": bool(args.gaussian_bias) if has_graph_priors else None,
+        "use_demo_corr": bool(args.demo_corr) if has_graph_priors else None,
+        "use_label_corr": bool(args.label_corr) if has_graph_priors else None,
         "target": "multilabel",
         "labels": MULTILABEL_TARGETS,
         "modality": args.modality,
         "use_context": use_context,
         "use_image_features": use_image_features,
-        "hidden_dim": args.hidden_dim,
-        "num_layers": args.num_layers,
-        "heads": args.heads,
+        "hidden_dim": int(raw_model.hidden_dim),
+        "num_layers": int(getattr(raw_model, "depth", args.num_layers)),
+        "heads": int(getattr(raw_model, "num_heads", args.heads)),
         "dropout": args.dropout,
         "learning_rate": args.lr,
         "backbone_lr": backbone_lr if (is_pretrained_vit and use_image_features and not args.freeze_backbone) else None,

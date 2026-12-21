@@ -48,6 +48,10 @@ class ExperimentSpec:
     use_hflip: bool
     use_kd: bool
     extra_args: Tuple[str, ...] = ()
+    override_epochs: Optional[int] = None
+    override_warmup: Optional[int] = None
+    override_patience: Optional[int] = None
+    override_num_layers: Optional[int] = None
 
 
 ALL_EXPERIMENTS: List[ExperimentSpec] = [
@@ -221,6 +225,105 @@ ALL_EXPERIMENTS: List[ExperimentSpec] = [
         use_kd=True,
         extra_args=("--no-label-corr",),
     ),
+    # --- Unified 12-Layer Multimodal Graph Transformer ---
+    ExperimentSpec(
+        key="u_unified_full",
+        group="unified",
+        description="Unified 12-layer Multimodal Graph Transformer (label-only final + graph priors + KD)",
+        architecture="unified_vit",
+        modality="img_ctx",
+        use_reg=True,
+        use_hflip=True,
+        use_kd=True,
+    ),
+    ExperimentSpec(
+        key="u_unified_nopriors",
+        group="unified",
+        description="Unified 12-layer Multimodal Graph Transformer without structural graph priors + KD",
+        architecture="unified_vit",
+        modality="img_ctx",
+        use_reg=True,
+        use_hflip=True,
+        use_kd=True,
+        extra_args=("--no-edge-type-bias", "--no-gaussian-bias", "--no-demo-corr", "--no-label-corr"),
+    ),
+    ExperimentSpec(
+        key="u_unified_img_only",
+        group="unified",
+        description="Unified 12-layer Multimodal Graph Transformer image_only + Full KD Recipe",
+        architecture="unified_vit",
+        modality="image_only",
+        use_reg=True,
+        use_hflip=True,
+        use_kd=True,
+    ),
+    # --- Refinement Suite (Late-Layer Unified Fusion, Lighter SDPA, Tighter 20-Epoch Cosine) ---
+    ExperimentSpec(
+        key="r1_uvit_late9",
+        group="refine",
+        description="Unified ViT late fusion (blocks 9-11 multimodal, 50ep schedule)",
+        architecture="unified_vit",
+        modality="img_ctx",
+        use_reg=True,
+        use_hflip=True,
+        use_kd=True,
+        extra_args=("--fusion-start-layer", "9"),
+    ),
+    ExperimentSpec(
+        key="r2_uvit_late9_ep20",
+        group="refine",
+        description="Unified ViT late fusion (blocks 9-11 multimodal, 20ep cosine/warmup=3)",
+        architecture="unified_vit",
+        modality="img_ctx",
+        use_reg=True,
+        use_hflip=True,
+        use_kd=True,
+        extra_args=("--fusion-start-layer", "9"),
+        override_epochs=20,
+        override_warmup=3,
+        override_patience=0,
+    ),
+    ExperimentSpec(
+        key="r3_sdpa_1l_ep20",
+        group="refine",
+        description="1-layer SDPA with structural priors (20ep cosine/warmup=3)",
+        architecture="sdpa",
+        modality="img_ctx",
+        use_reg=True,
+        use_hflip=True,
+        use_kd=True,
+        override_num_layers=1,
+        override_epochs=20,
+        override_warmup=3,
+        override_patience=0,
+    ),
+    ExperimentSpec(
+        key="r4_sdpa_2l_ep20",
+        group="refine",
+        description="2-layer SDPA with structural priors (20ep cosine/warmup=3)",
+        architecture="sdpa",
+        modality="img_ctx",
+        use_reg=True,
+        use_hflip=True,
+        use_kd=True,
+        override_num_layers=2,
+        override_epochs=20,
+        override_warmup=3,
+        override_patience=0,
+    ),
+    ExperimentSpec(
+        key="r5_mlp_ep20",
+        group="refine",
+        description="Matched LateFusionMLP baseline (20ep cosine/warmup=3)",
+        architecture="late_fusion_mlp",
+        modality="img_ctx",
+        use_reg=True,
+        use_hflip=True,
+        use_kd=True,
+        override_epochs=20,
+        override_warmup=3,
+        override_patience=0,
+    ),
 ]
 
 SPEC_BY_KEY: Dict[str, ExperimentSpec] = {spec.key: spec for spec in ALL_EXPERIMENTS}
@@ -262,6 +365,22 @@ SUITE_MAP: Dict[str, List[str]] = {
         "p_no_demo_corr",
         "p_no_label_corr",
     ],
+    "unified": [
+        "l3_mlp_full_kd",
+        "l6_sdpa_full",
+        "u_unified_full",
+        "u_unified_nopriors",
+        "u_unified_img_only",
+    ],
+    "refine": [
+        "l3_mlp_full_kd",
+        "l6_sdpa_full",
+        "r1_uvit_late9",
+        "r2_uvit_late9_ep20",
+        "r3_sdpa_1l_ep20",
+        "r4_sdpa_2l_ep20",
+        "r5_mlp_ep20",
+    ],
     "all": [spec.key for spec in ALL_EXPERIMENTS],
 }
 
@@ -301,6 +420,13 @@ def build_command(
 ) -> List[str]:
     script_path = Path(__file__).resolve().parent / "train_poc_multilabel.py"
     root_path = args.root.expanduser().resolve()
+    eff_epochs = min(args.epochs, spec.override_epochs) if spec.override_epochs is not None else args.epochs
+    eff_patience = (
+        spec.override_patience
+        if (spec.override_patience is not None and spec.override_epochs is not None and args.epochs >= spec.override_epochs)
+        else args.early_stopping_patience
+    )
+    eff_num_layers = spec.override_num_layers if spec.override_num_layers is not None else args.num_layers
     cmd = [
         sys.executable,
         str(script_path),
@@ -312,17 +438,20 @@ def build_command(
         "--image-size", str(args.image_size),
         "--patch-size", "16",
         "--hidden-dim", str(args.hidden_dim),
-        "--num-layers", str(args.num_layers),
+        "--num-layers", str(eff_num_layers),
         "--heads", str(args.heads),
         "--batch-size", str(args.batch_size),
-        "--epochs", str(args.epochs),
-        "--early-stopping-patience", str(args.early_stopping_patience),
+        "--epochs", str(eff_epochs),
+        "--early-stopping-patience", str(eff_patience),
         "--num-workers", str(args.num_workers),
         "--seed", str(seed),
         "--wandb-mode", args.wandb_mode,
         "--wandb-project", args.wandb_project,
         "--wandb-run-name", f"phase2_{spec.key}_s{seed}",
     ]
+    if spec.override_warmup is not None:
+        eff_warmup = min(spec.override_warmup, max(1, eff_epochs - 1))
+        cmd.extend(["--warmup-epochs", str(eff_warmup)])
 
     if spec.use_reg:
         cmd.extend(["--drop-path-rate", "0.1", "--weight-decay", "0.05", "--fundus-aug", "--ema-decay", "0.995"])
@@ -375,7 +504,7 @@ def summarize_phase2_runs(
     loaded_records: Dict[Tuple[str, int], Dict[str, Any]] = {}
 
     # Load all available result JSONs first so cross-pair deltas can check ALL_EXPERIMENTS if present
-    candidate_keys = list(dict.fromkeys([s.key for s in specs] + ["l3_mlp_full_kd", "l4_q2l_full_kd", "l6_sdpa_full", "m_mlp_img_only", "m_q2l_img_only", "m_sdpa_img_only"]))
+    candidate_keys = list(dict.fromkeys([s.key for s in specs] + ["l3_mlp_full_kd", "l4_q2l_full_kd", "l6_sdpa_full", "m_mlp_img_only", "m_q2l_img_only", "m_sdpa_img_only", "u_unified_full", "u_unified_img_only"]))
     for key in candidate_keys:
         for seed in seeds:
             run_dir = output_root / f"{key}_s{seed}"
@@ -480,6 +609,7 @@ def summarize_phase2_runs(
 
     # Per-label Modality Deltas (img_ctx - image_only) across architectures
     modality_pairs = [
+        ("unified_vit", "u_unified_full", "u_unified_img_only"),
         ("sdpa", "l6_sdpa_full", "m_sdpa_img_only"),
         ("query2label", "l4_q2l_full_kd", "m_q2l_img_only"),
         ("late_fusion_mlp", "l3_mlp_full_kd", "m_mlp_img_only"),

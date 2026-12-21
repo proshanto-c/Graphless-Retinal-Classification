@@ -140,6 +140,52 @@ class ConvStemPatchEmbed(nn.Module):
         return self.norm(x) + self.pos_embed.to(dtype=x.dtype)
 
 
+def _load_timm_vit_backbone(
+    model_name: str,
+    image_size: int,
+    patch_size: int = 16,
+    in_channels: int = 3,
+    pretrained: bool = True,
+    drop_path_rate: float = 0.0,
+) -> nn.Module:
+    """Loads a timm ViT backbone with HF_HUB_OFFLINE fallback when pretrained weights are cached."""
+    if patch_size != 16:
+        raise ValueError(f"Pretrained ViT requires patch_size == 16, got {patch_size}.")
+    if in_channels != 3:
+        raise ValueError(f"Pretrained ViT requires in_channels == 3, got {in_channels}.")
+    if image_size % patch_size != 0:
+        raise ValueError(
+            f"image_size ({image_size}) must be divisible by patch_size ({patch_size})."
+        )
+
+    import timm
+
+    create_kwargs = dict(
+        pretrained=pretrained,
+        num_classes=0,
+        global_pool="",
+        img_size=image_size,
+        dynamic_img_size=True,
+        drop_path_rate=drop_path_rate,
+    )
+    try:
+        return timm.create_model(model_name, **create_kwargs)
+    except Exception as exc:
+        if not pretrained:
+            raise
+        prev_offline = os.environ.get("HF_HUB_OFFLINE")
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        try:
+            return timm.create_model(model_name, **create_kwargs)
+        except Exception:
+            raise exc
+        finally:
+            if prev_offline is None:
+                os.environ.pop("HF_HUB_OFFLINE", None)
+            else:
+                os.environ["HF_HUB_OFFLINE"] = prev_offline
+
+
 class PretrainedViTPatchEmbed(nn.Module):
     """
     Pretrained pure-attention ViT patch encoder (e.g., RETFound_MAE or ViT-Small)
@@ -160,48 +206,20 @@ class PretrainedViTPatchEmbed(nn.Module):
         drop_path_rate: float = 0.0,
     ) -> None:
         super().__init__()
-        if patch_size != 16:
-            raise ValueError(f"PretrainedViTPatchEmbed requires patch_size == 16, got {patch_size}.")
-        if in_channels != 3:
-            raise ValueError(f"PretrainedViTPatchEmbed requires in_channels == 3, got {in_channels}.")
-        if image_size % patch_size != 0:
-            raise ValueError(
-                f"image_size ({image_size}) must be divisible by patch_size ({patch_size})."
-            )
-
-        import timm
-
+        self.backbone = _load_timm_vit_backbone(
+            model_name=model_name,
+            image_size=image_size,
+            patch_size=patch_size,
+            in_channels=in_channels,
+            pretrained=pretrained,
+            drop_path_rate=drop_path_rate,
+        )
         self.image_size = image_size
         self.patch_size = patch_size
         self.grid_h = image_size // patch_size
         self.grid_w = image_size // patch_size
         self.n_patches = self.grid_h * self.grid_w
         self.freeze_backbone = freeze_backbone
-
-        create_kwargs = dict(
-            pretrained=pretrained,
-            num_classes=0,
-            global_pool="",
-            img_size=image_size,
-            dynamic_img_size=True,
-            drop_path_rate=drop_path_rate,
-        )
-        try:
-            self.backbone = timm.create_model(model_name, **create_kwargs)
-        except Exception as exc:
-            if not pretrained:
-                raise
-            prev_offline = os.environ.get("HF_HUB_OFFLINE")
-            os.environ["HF_HUB_OFFLINE"] = "1"
-            try:
-                self.backbone = timm.create_model(model_name, **create_kwargs)
-            except Exception:
-                raise exc
-            finally:
-                if prev_offline is None:
-                    os.environ.pop("HF_HUB_OFFLINE", None)
-                else:
-                    os.environ["HF_HUB_OFFLINE"] = prev_offline
 
         if grad_checkpointing and hasattr(self.backbone, "set_grad_checkpointing"):
             self.backbone.set_grad_checkpointing(True)
@@ -542,6 +560,7 @@ class _BaseMultimodalEncoder(nn.Module):
         drop_path_rate: float,
         retfound_model_name: str,
         vit_small_model_name: str,
+        build_patch_encoder: bool = True,
     ) -> None:
         self.use_context = use_context
         self.use_image_features = use_image_features
@@ -568,7 +587,7 @@ class _BaseMultimodalEncoder(nn.Module):
         self.grid_w = self.image_size // self.patch_size
         self.n_patches = self.grid_h * self.grid_w
 
-        if self.use_image_features:
+        if self.use_image_features and build_patch_encoder:
             self.patch_embed: Optional[nn.Module] = build_patch_embed(
                 image_encoder=image_encoder,
                 image_size=image_size,
@@ -1207,4 +1226,614 @@ class Query2LabelModel(_BaseMultimodalEncoder):
             return logits, tgt
         if return_patch_tokens:
             return logits, patch_x
+        return logits
+
+
+class GraphAttentionBias(nn.Module):
+    """
+    Constructs learnable pairwise node-type biases plus disjoint diagonal continuous
+    graph priors (2D Gaussian spatial patch prior, mixed-type demographic association
+    prior, and label Pearson correlation prior) for multimodal SDPA layers.
+    Returns None when all priors and padding masks are disabled so PyTorch can use FlashAttention.
+    """
+
+    def __init__(
+        self,
+        heads: int,
+        num_node_types: int,
+        use_image_features: bool = True,
+        use_context: bool = True,
+        label_only: bool = False,
+        use_edge_type_bias: bool = True,
+        use_gaussian_bias: bool = True,
+        use_demo_corr: bool = True,
+        use_label_corr: bool = True,
+        init_scale: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.heads = heads
+        self.num_node_types = num_node_types
+        self.label_only = label_only
+        self.use_edge_type_bias = use_edge_type_bias
+        self.use_gaussian_bias = bool(use_gaussian_bias and use_image_features and not label_only)
+        self.use_demo_corr = bool(use_demo_corr and use_context and not label_only)
+        self.use_label_corr = bool(use_label_corr)
+
+        if self.use_edge_type_bias:
+            dst_types = 1 if self.label_only else num_node_types
+            self.edge_type_bias: Optional[nn.Parameter] = nn.Parameter(
+                torch.zeros(heads, dst_types, num_node_types)
+            )
+        else:
+            self.register_parameter("edge_type_bias", None)
+
+        self.patch_bias_scale: Optional[nn.Parameter] = (
+            nn.Parameter(torch.full((1, heads, 1, 1), float(init_scale)))
+            if self.use_gaussian_bias
+            else None
+        )
+        self.demo_bias_scale: Optional[nn.Parameter] = (
+            nn.Parameter(torch.full((1, heads, 1, 1), float(init_scale)))
+            if self.use_demo_corr
+            else None
+        )
+        self.label_bias_scale: Optional[nn.Parameter] = (
+            nn.Parameter(torch.full((1, heads, 1, 1), float(init_scale)))
+            if self.use_label_corr
+            else None
+        )
+
+    def forward(
+        self,
+        node_types: torch.Tensor,
+        n_patches_total: int,
+        n_demo: int,
+        n_labels: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        batch_size: int,
+        patch_gaussian_bias: Optional[torch.Tensor] = None,
+        demo_corr_matrix: Optional[torch.Tensor] = None,
+        label_corr_matrix: Optional[torch.Tensor] = None,
+        key_padding_mask: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        n = int(node_types.shape[0])
+        q_len = n_labels if self.label_only else n
+
+        type_bias: Optional[torch.Tensor] = None
+        if self.edge_type_bias is not None:
+            if self.label_only:
+                type_bias = self.edge_type_bias[:, :, node_types].unsqueeze(0).to(dtype=dtype)
+            else:
+                type_bias = self.edge_type_bias[:, node_types][:, :, node_types].unsqueeze(0).to(dtype=dtype)
+
+        has_patch_prior = (
+            (not self.label_only)
+            and n_patches_total > 0
+            and patch_gaussian_bias is not None
+            and self.patch_bias_scale is not None
+        )
+        demo_start = n_patches_total
+        demo_end = demo_start + n_demo
+        has_demo_prior = (
+            (not self.label_only)
+            and n_demo > 0
+            and demo_corr_matrix is not None
+            and self.demo_bias_scale is not None
+        )
+        has_label_prior = n_labels > 0 and label_corr_matrix is not None and self.label_bias_scale is not None
+
+        edge_prior: Optional[torch.Tensor] = None
+        if has_patch_prior or has_demo_prior or has_label_prior:
+            edge_prior = torch.zeros((1, self.heads, q_len, n), device=device, dtype=dtype)
+            if has_patch_prior:
+                edge_prior[:, :, :n_patches_total, :n_patches_total] = (
+                    self.patch_bias_scale * patch_gaussian_bias
+                ).to(dtype=dtype)
+            if has_demo_prior:
+                edge_prior[:, :, demo_start:demo_end, demo_start:demo_end] = (
+                    self.demo_bias_scale * demo_corr_matrix
+                ).to(dtype=dtype)
+            if has_label_prior:
+                if self.label_only:
+                    edge_prior[:, :, :, demo_end:] = (
+                        self.label_bias_scale * label_corr_matrix
+                    ).to(dtype=dtype)
+                else:
+                    edge_prior[:, :, demo_end:, demo_end:] = (
+                        self.label_bias_scale * label_corr_matrix
+                    ).to(dtype=dtype)
+
+        if type_bias is not None and edge_prior is not None:
+            attn_mask: Optional[torch.Tensor] = type_bias + edge_prior
+        elif type_bias is not None:
+            attn_mask = type_bias.expand(-1, -1, q_len, -1)
+        elif edge_prior is not None:
+            attn_mask = edge_prior
+        else:
+            attn_mask = None
+
+        if key_padding_mask is not None:
+            if attn_mask is None:
+                attn_mask = torch.zeros((batch_size, 1, q_len, n), device=device, dtype=dtype)
+            else:
+                attn_mask = attn_mask.expand(batch_size, -1, q_len, n)
+            attn_mask = attn_mask.masked_fill(~key_padding_mask[:, None, None, :], float("-inf"))
+
+        return attn_mask.contiguous() if attn_mask is not None else None
+
+
+class UnifiedMultimodalGraphTransformer(_BaseMultimodalEncoder):
+    """
+    Unified L-layer Multimodal Graph Transformer built directly on top of a pretrained
+    ViT backbone (e.g., 12-layer ViT-Small or 24-layer RETFound_MAE). Image patches,
+    clinical covariate tokens, and label prototype queries attend jointly at every layer
+    with zero-initialized structural graph priors and optional label-only final-layer queries.
+    """
+
+    def __init__(
+        self,
+        num_labels: int,
+        demographic_specs: Sequence[DemographicSpec],
+        hidden_dim: int = 384,
+        num_layers: int = 12,
+        dropout: float = 0.1,
+        heads: int = 6,
+        initial_biases: Optional[Sequence[float]] = None,
+        use_context: bool = True,
+        use_image_features: bool = True,
+        image_size: int = 512,
+        patch_size: int = 16,
+        in_channels: int = 3,
+        image_encoder: str = "vit_small_patch16",
+        demo_corr_matrix: Optional[torch.Tensor] = None,
+        label_corr_matrix: Optional[torch.Tensor] = None,
+        ffn_mult: int = 2,
+        pretrained_encoder: bool = True,
+        freeze_image_backbone: bool = False,
+        grad_checkpointing: bool = False,
+        drop_path_rate: float = 0.0,
+        retfound_model_name: str = "hf-hub:bitfount/RETFound_MAE",
+        vit_small_model_name: str = "vit_small_patch16_384.augreg_in21k_ft_in1k",
+        label_only_final: bool = True,
+        use_edge_type_bias: bool = True,
+        use_gaussian_bias: bool = True,
+        use_demo_corr: bool = True,
+        use_label_corr: bool = True,
+        fusion_start_layer: int = 0,
+    ) -> None:
+        super().__init__()
+        del hidden_dim, num_layers, heads, ffn_mult  # Determined by pretrained ViT backbone.
+        if not use_image_features:
+            raise ValueError("UnifiedMultimodalGraphTransformer requires use_image_features=True.")
+        if image_encoder not in ("vit_small_patch16", "retfound_mae"):
+            raise ValueError(
+                "UnifiedMultimodalGraphTransformer requires image_encoder in ('vit_small_patch16', 'retfound_mae')."
+            )
+
+        model_name = retfound_model_name if image_encoder == "retfound_mae" else vit_small_model_name
+        self.backbone = _load_timm_vit_backbone(
+            model_name=model_name,
+            image_size=image_size,
+            patch_size=patch_size,
+            in_channels=in_channels,
+            pretrained=pretrained_encoder,
+            drop_path_rate=drop_path_rate,
+        )
+
+        embed_dim = int(self.backbone.embed_dim)
+        self.num_heads = int(self.backbone.blocks[0].attn.num_heads)
+        self.depth = len(self.backbone.blocks)
+        self.fusion_start_layer = int(fusion_start_layer)
+        if self.fusion_start_layer < 0 or self.fusion_start_layer >= self.depth:
+            raise ValueError(
+                f"fusion_start_layer ({self.fusion_start_layer}) must be in [0, {self.depth - 1}]."
+            )
+        self.grad_checkpointing = bool(grad_checkpointing)
+        self.freeze_backbone = bool(freeze_image_backbone)
+        self.patch_token_dim = embed_dim
+        self.label_only_final = bool(label_only_final)
+        self.use_edge_type_bias = bool(use_edge_type_bias)
+        self.use_gaussian_bias = bool(use_gaussian_bias)
+        self.use_demo_corr = bool(use_demo_corr)
+        self.use_label_corr = bool(use_label_corr)
+
+        # Warm-start label tokens from pretrained CLS token (+ its pos_embed) and strip prefix tokens
+        # so the backbone carries zero unused parameters and exact spatial patch positional embeddings.
+        cls_init: Optional[torch.Tensor] = None
+        if getattr(self.backbone, "cls_token", None) is not None:
+            cls_vec = self.backbone.cls_token.detach().clone()
+            if (
+                getattr(self.backbone, "pos_embed", None) is not None
+                and not getattr(self.backbone, "no_embed_class", False)
+            ):
+                cls_vec = cls_vec + self.backbone.pos_embed[:, :1, :].detach().clone()
+            cls_init = cls_vec.reshape(1, embed_dim)
+            self.backbone.cls_token = None
+
+        if getattr(self.backbone, "pos_embed", None) is not None and int(getattr(self.backbone, "num_prefix_tokens", 0)) > 0:
+            n_prefix = int(self.backbone.num_prefix_tokens)
+            self.backbone.pos_embed = nn.Parameter(
+                self.backbone.pos_embed[:, n_prefix:, :].detach().clone()
+            )
+            self.backbone.num_prefix_tokens = 0
+            if hasattr(self.backbone, "has_class_token"):
+                self.backbone.has_class_token = False
+
+        if self.freeze_backbone:
+            for p in self.backbone.parameters():
+                p.requires_grad = False
+            self.backbone.eval()
+
+        # Initialize shared demographic encoders + output_bias at backbone embed_dim (no extra patch_embed).
+        self._init_multimodal_encoders(
+            num_labels=num_labels,
+            demographic_specs=demographic_specs,
+            hidden_dim=embed_dim,
+            dropout=dropout,
+            initial_biases=initial_biases,
+            use_context=use_context,
+            use_image_features=True,
+            image_size=image_size,
+            patch_size=patch_size,
+            in_channels=in_channels,
+            image_encoder=image_encoder,
+            pretrained_encoder=pretrained_encoder,
+            freeze_image_backbone=freeze_image_backbone,
+            grad_checkpointing=grad_checkpointing,
+            drop_path_rate=drop_path_rate,
+            retfound_model_name=retfound_model_name,
+            vit_small_model_name=vit_small_model_name,
+            build_patch_encoder=False,
+        )
+
+        # Match ViT embedding scale for newly introduced label & demographic tokens.
+        self.label_token = nn.Embedding(num_labels, embed_dim)
+        with torch.no_grad():
+            if cls_init is not None:
+                self.label_token.weight.copy_(
+                    cls_init.expand(num_labels, -1) + 0.02 * torch.randn(num_labels, embed_dim)
+                )
+            else:
+                nn.init.trunc_normal_(self.label_token.weight, std=0.02)
+
+        if self.has_context:
+            nn.init.trunc_normal_(self.demo_field_embed.weight, std=0.02)
+            nn.init.trunc_normal_(self.demo_kind_embed.weight, std=0.02)
+            for tbl in self.demo_cat_tables:
+                nn.init.trunc_normal_(tbl.weight, std=0.02)
+
+        active_types = ["patch"]
+        if self.has_context:
+            active_types.append("demographic")
+        active_types.append("label")
+        self.node_type_to_id = {name: idx for idx, name in enumerate(active_types)}
+        self.type_bias = nn.ParameterDict({
+            t: nn.Parameter(torch.zeros(embed_dim)) for t in active_types
+        })
+
+        # --- Static Edge-Prior Buffers ---
+        coords_y = torch.arange(self.grid_h).repeat_interleave(self.grid_w)
+        coords_x = torch.arange(self.grid_w).repeat(self.grid_h)
+        dist_sq = (coords_y.unsqueeze(1) - coords_y.unsqueeze(0)) ** 2 + (
+            coords_x.unsqueeze(1) - coords_x.unsqueeze(0)
+        ) ** 2
+        sigma_sq = (self.grid_w / 2.0) ** 2
+        gaussian_bias = torch.exp(-dist_sq.float() / sigma_sq).unsqueeze(0).unsqueeze(0)
+        self.register_buffer("gaussian_bias", gaussian_bias)
+
+        if self.has_context:
+            n_demo = len(self.demographic_specs)
+            if demo_corr_matrix is not None:
+                demo_corr = torch.nan_to_num(demo_corr_matrix.detach().clone().float(), nan=0.0)
+            else:
+                demo_corr = torch.eye(n_demo, dtype=torch.float32)
+            self.register_buffer("demo_corr_matrix", demo_corr.view(1, 1, n_demo, n_demo))
+        else:
+            self.register_buffer("demo_corr_matrix", None)
+
+        if label_corr_matrix is not None:
+            label_corr = torch.nan_to_num(label_corr_matrix.detach().clone().float(), nan=0.0)
+        else:
+            label_corr = torch.eye(num_labels, dtype=torch.float32)
+        self.register_buffer("label_corr_matrix", label_corr.view(1, 1, num_labels, num_labels))
+
+        # Per-layer zero-initialized structural graph biases (only for multimodal layers >= fusion_start_layer).
+        self.graph_biases = nn.ModuleList([
+            GraphAttentionBias(
+                heads=self.num_heads,
+                num_node_types=len(active_types),
+                use_image_features=True,
+                use_context=self.has_context,
+                label_only=(self.label_only_final and (layer_idx == self.depth - 1)),
+                use_edge_type_bias=self.use_edge_type_bias,
+                use_gaussian_bias=self.use_gaussian_bias,
+                use_demo_corr=self.use_demo_corr,
+                use_label_corr=self.use_label_corr,
+                init_scale=0.0,
+            )
+            for layer_idx in range(self.fusion_start_layer, self.depth)
+        ])
+
+        self.label_head = nn.Sequential(
+            nn.Linear(embed_dim, embed_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(embed_dim, 1, bias=False),
+        )
+
+    def train(self, mode: bool = True) -> "UnifiedMultimodalGraphTransformer":
+        super().train(mode)
+        if self.freeze_backbone:
+            self.backbone.eval()
+        return self
+
+    def encode_demographics(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
+        return self._encode_demographic_tokens(batch) + self.type_bias["demographic"]
+
+    def _embed_single_images(self, imgs: torch.Tensor, add_type_bias: bool = True) -> torch.Tensor:
+        if imgs.shape[-2:] != (self.image_size, self.image_size):
+            raise ValueError(
+                f"Expected image spatial dims ({self.image_size}, {self.image_size}), "
+                f"got {tuple(imgs.shape[-2:])}."
+            )
+        x = self.backbone.patch_embed(imgs)
+        x = self.backbone._pos_embed(x)
+        x = self.backbone.patch_drop(x)
+        x = self.backbone.norm_pre(x)
+        return (x + self.type_bias["patch"]) if add_type_bias else x
+
+    def encode_patches(
+        self,
+        raw_images: torch.Tensor,
+        image_mask: Optional[torch.Tensor] = None,
+        add_type_bias: bool = True,
+    ) -> torch.Tensor:
+        if raw_images.dim() == 4:
+            raw_images = raw_images.unsqueeze(1)
+        b, m, c, h, w = raw_images.shape
+
+        if image_mask is not None and not image_mask.all():
+            valid_imgs = raw_images[image_mask]
+            encoded_valid = self._embed_single_images(valid_imgs, add_type_bias=add_type_bias)
+            out = torch.zeros(
+                (b, m, self.n_patches, self.hidden_dim),
+                device=raw_images.device,
+                dtype=encoded_valid.dtype,
+            )
+            out[image_mask] = encoded_valid
+            return out.reshape(b, m * self.n_patches, self.hidden_dim)
+
+        flat_imgs = raw_images.reshape(b * m, c, h, w)
+        encoded = self._embed_single_images(flat_imgs, add_type_bias=add_type_bias)
+        return encoded.view(b, m * self.n_patches, self.hidden_dim)
+
+    def _forward_vit_block(
+        self,
+        block: nn.Module,
+        x: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+        label_only: bool = False,
+        n_labels: int = 0,
+        return_attention: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if not label_only and not return_attention:
+            if self.grad_checkpointing and self.training:
+                from torch.utils.checkpoint import checkpoint
+
+                return checkpoint(block, x, attn_mask, use_reentrant=False)
+            return block(x, attn_mask=attn_mask)
+
+        attn = block.attn
+        b, n, _ = x.shape
+        x_q = x[:, -n_labels:, :] if label_only else x
+        q_len = n_labels if label_only else n
+
+        if label_only:
+            xn_q = block.norm1(x_q)
+            xn_kv = block.norm1(x)
+            attn_dim = attn.attn_dim
+            qkv_w = attn.qkv.weight
+            qkv_b = attn.qkv.bias
+            q_lin = F.linear(xn_q, qkv_w[:attn_dim], qkv_b[:attn_dim] if qkv_b is not None else None)
+            kv_lin = F.linear(xn_kv, qkv_w[attn_dim:], qkv_b[attn_dim:] if qkv_b is not None else None)
+            q = q_lin.reshape(b, q_len, attn.num_heads, attn.head_dim).transpose(1, 2)
+            kv = kv_lin.reshape(b, n, 2, attn.num_heads, attn.head_dim).permute(2, 0, 3, 1, 4)
+            k, v = kv.unbind(0)
+            gate = attn.gate(xn_q).sigmoid() if getattr(attn, "gate", None) is not None else None
+        else:
+            xn = block.norm1(x)
+            qkv = attn.qkv(xn).reshape(b, n, 3, attn.num_heads, attn.head_dim).permute(2, 0, 3, 1, 4)
+            q, k, v = qkv.unbind(0)
+            gate = attn.gate(xn).sigmoid() if getattr(attn, "gate", None) is not None else None
+
+        q, k = attn.q_norm(q), attn.k_norm(k)
+        drop_p = attn.attn_drop.p if self.training else 0.0
+        attn_weights: Optional[torch.Tensor] = None
+        if return_attention:
+            scores = torch.matmul(q * attn.scale, k.transpose(-2, -1))
+            if attn_mask is not None:
+                scores = scores + attn_mask
+            attn_weights = scores.softmax(dim=-1)
+            attn_probs = attn.attn_drop(attn_weights)
+            attn_out = torch.matmul(attn_probs, v)
+        else:
+            attn_out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, dropout_p=drop_p
+            )
+
+        attn_out = attn_out.transpose(1, 2).reshape(b, q_len, attn.attn_dim)
+        attn_out = attn.norm(attn_out)
+        if gate is not None:
+            attn_out = attn_out * gate
+        attn_out = attn.proj_drop(attn.proj(attn_out))
+
+        x_out = x_q + block.drop_path1(block.ls1(attn_out))
+        x_out = x_out + block.drop_path2(block.ls2(block.mlp(block.norm2(x_out))))
+
+        if return_attention:
+            assert attn_weights is not None
+            return x_out, attn_weights
+        return x_out
+
+    def forward(
+        self,
+        batch: Dict[str, torch.Tensor],
+        return_attention: bool = False,
+        return_label_embeddings: bool = False,
+        return_patch_tokens: bool = False,
+        **kwargs: Any,
+    ) -> Union[torch.Tensor, Tuple[Any, ...]]:
+        del kwargs
+        raw_images = batch["raw_images"]
+        if raw_images.dim() == 4:
+            raw_images = raw_images.unsqueeze(1)
+        batch_size = raw_images.shape[0]
+        m = raw_images.shape[1]
+        device = raw_images.device
+        image_mask = batch.get("image_mask")
+
+        patch_x = self.encode_patches(
+            raw_images,
+            image_mask=image_mask,
+            add_type_bias=(self.fusion_start_layer == 0),
+        )
+        n_patches_total = patch_x.shape[1]
+
+        patch_mask: Optional[torch.Tensor] = None
+        if image_mask is not None and not image_mask.all():
+            patch_mask = image_mask.unsqueeze(-1).expand(-1, -1, self.n_patches).reshape(batch_size, n_patches_total)
+
+        vision_attentions: List[torch.Tensor] = []
+        if self.fusion_start_layer > 0:
+            patch_pad_mask: Optional[torch.Tensor] = None
+            if patch_mask is not None:
+                patch_pad_mask = (
+                    torch.zeros((batch_size, 1, n_patches_total, n_patches_total), dtype=patch_x.dtype, device=device)
+                    .masked_fill(~patch_mask[:, None, None, :], float("-inf"))
+                    .contiguous()
+                )
+            vis_x = patch_x
+            for layer_idx in range(self.fusion_start_layer):
+                vis_out = self._forward_vit_block(
+                    block=self.backbone.blocks[layer_idx],
+                    x=vis_x,
+                    attn_mask=patch_pad_mask,
+                    label_only=False,
+                    return_attention=return_attention,
+                )
+                if return_attention:
+                    vis_x, vis_attn_w = vis_out
+                    vision_attentions.append(vis_attn_w)
+                else:
+                    vis_x = vis_out
+                if patch_mask is not None:
+                    vis_x = vis_x * patch_mask.unsqueeze(-1).to(dtype=vis_x.dtype)
+            patch_x = vis_x + self.type_bias["patch"]
+            if patch_mask is not None:
+                patch_x = patch_x * patch_mask.unsqueeze(-1).to(dtype=patch_x.dtype)
+
+        node_chunks = [patch_x]
+        type_chunks = [
+            torch.full((n_patches_total,), self.node_type_to_id["patch"], dtype=torch.long, device=device)
+        ]
+
+        patch_gaussian_bias: Optional[torch.Tensor] = None
+        if self.use_gaussian_bias:
+            if m == 1:
+                patch_gaussian_bias = self.gaussian_bias
+            else:
+                block_g = torch.block_diag(*([self.gaussian_bias[0, 0]] * m))
+                patch_gaussian_bias = block_g.unsqueeze(0).unsqueeze(0)
+
+        n_demo = 0
+        if self.has_context:
+            demo_x = self.encode_demographics(batch)
+            n_demo = demo_x.shape[1]
+            node_chunks.append(demo_x)
+            type_chunks.append(
+                torch.full((n_demo,), self.node_type_to_id["demographic"], dtype=torch.long, device=device)
+            )
+
+        label_idx = torch.arange(self.num_labels, dtype=torch.long, device=device)
+        label_x = (self.label_token(label_idx) + self.type_bias["label"]).unsqueeze(0).expand(batch_size, -1, -1)
+        node_chunks.append(label_x)
+        type_chunks.append(
+            torch.full((self.num_labels,), self.node_type_to_id["label"], dtype=torch.long, device=device)
+        )
+
+        x = torch.cat(node_chunks, dim=1)
+        node_types = torch.cat(type_chunks, dim=0)
+
+        key_padding_mask: Optional[torch.Tensor] = None
+        if patch_mask is not None:
+            non_patch_mask = torch.ones((batch_size, n_demo + self.num_labels), dtype=torch.bool, device=device)
+            key_padding_mask = torch.cat([patch_mask, non_patch_mask], dim=1)
+
+        attentions: List[torch.Tensor] = []
+        post_graph_patches: Optional[torch.Tensor] = None
+        for layer_idx in range(self.fusion_start_layer, self.depth):
+            block = self.backbone.blocks[layer_idx]
+            bias_mod = self.graph_biases[layer_idx - self.fusion_start_layer]
+            is_label_only = bool(self.label_only_final and (layer_idx == self.depth - 1))
+            if is_label_only and return_patch_tokens:
+                post_graph_patches = self.backbone.norm(x[:, :n_patches_total, :])
+
+            attn_mask = bias_mod(
+                node_types=node_types,
+                n_patches_total=n_patches_total,
+                n_demo=n_demo,
+                n_labels=self.num_labels,
+                dtype=x.dtype,
+                device=device,
+                batch_size=batch_size,
+                patch_gaussian_bias=patch_gaussian_bias,
+                demo_corr_matrix=self.demo_corr_matrix if self.use_demo_corr else None,
+                label_corr_matrix=self.label_corr_matrix if self.use_label_corr else None,
+                key_padding_mask=key_padding_mask,
+            )
+
+            layer_out = self._forward_vit_block(
+                block=block,
+                x=x,
+                attn_mask=attn_mask,
+                label_only=is_label_only,
+                n_labels=self.num_labels,
+                return_attention=return_attention,
+            )
+            if return_attention:
+                x, attn_w = layer_out
+                attentions.append(attn_w)
+            else:
+                x = layer_out
+
+            if (not is_label_only) and key_padding_mask is not None:
+                x = x * key_padding_mask.unsqueeze(-1).to(dtype=x.dtype)
+
+        if return_patch_tokens and post_graph_patches is None:
+            post_graph_patches = self.backbone.norm(x[:, :n_patches_total, :])
+
+        label_out = self.backbone.norm(x[:, -self.num_labels:, :])
+        logits = self.label_head(label_out).squeeze(-1) + self.output_bias
+        if return_attention:
+            info: Dict[str, Any] = {
+                "attentions": attentions,
+                "n_patches": n_patches_total,
+                "n_demo": n_demo,
+                "n_labels": self.num_labels,
+            }
+            if self.fusion_start_layer > 0:
+                info["vision_attentions"] = vision_attentions
+                info["fusion_start_layer"] = self.fusion_start_layer
+            if return_label_embeddings:
+                info["label_embeddings"] = label_out
+            if return_patch_tokens:
+                info["patch_tokens"] = post_graph_patches
+            return logits, info
+        if return_label_embeddings and return_patch_tokens:
+            return logits, label_out, post_graph_patches
+        if return_label_embeddings:
+            return logits, label_out
+        if return_patch_tokens:
+            return logits, post_graph_patches
         return logits
