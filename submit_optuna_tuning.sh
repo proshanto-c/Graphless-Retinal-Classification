@@ -95,7 +95,8 @@ python tune_optuna.py \
     --patch-size 16 \
     --batch-size 16 \
     --epochs 35 \
-    --early-stopping-patience 10 \
+    --early-stopping-patience 0 \
+    --pruner none \
     --total-trials $TOTAL_TRIALS \
     --split-total $SPLIT_TOTAL \
     --split-index ${SLURM_ARRAY_TASK_ID:-0} \
