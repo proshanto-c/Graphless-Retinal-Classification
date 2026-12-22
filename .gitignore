@@ -60,6 +60,7 @@ README.md
 !eval_cohort_faithfulness.py
 !tune_optuna.py
 !submit_optuna_tuning.sh
+!submit_prepare_kd_cache.sh
 
 # 8. Core Model Architecture & Shared Utilities
 !gnn/
