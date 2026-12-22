@@ -109,6 +109,7 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--image-encoder", type=str, default="conv_stem", choices=["conv_stem", "vit_patchify", "retfound_mae", "vit_small_patch16"])
     p.add_argument("--image-size", type=int, default=None, help="Input spatial size (defaults to 384 for retfound_mae, 512 otherwise).")
     p.add_argument("--patch-size", type=int, default=None, help="Patch grid stride (defaults to 16 for retfound_mae/vit_small_patch16, 32 otherwise).")
+    p.add_argument("--graph-grid-size", type=int, default=None, help="Optional pooled patch grid side length fed to sdpa/query2label (e.g. 8 for 8x8=64 or 16 for 16x16=256 nodes). None keeps native image_size/patch_size.")
 
     # Previous Multilabel Hyperparameters
     p.add_argument("--hidden-dim", type=int, default=512)
@@ -531,6 +532,11 @@ def main() -> None:
         raise ValueError(f"--fusion-start-layer must be >= 0, got {args.fusion_start_layer}.")
     if args.architecture == "unified_vit" and (not use_image_features or args.image_encoder not in ("vit_small_patch16", "retfound_mae")):
         raise ValueError("--architecture unified_vit requires image features (--modality img_ctx or image_only) and a pretrained ViT encoder ('vit_small_patch16' or 'retfound_mae').")
+    if args.graph_grid_size is not None and args.architecture == "unified_vit" and args.graph_grid_size != (args.image_size // args.patch_size):
+        raise ValueError(
+            f"--graph-grid-size ({args.graph_grid_size}) is not supported for unified_vit "
+            f"(expected {args.image_size // args.patch_size} or unset)."
+        )
     aspect_preserve = bool(args.aspect_preserve) if args.aspect_preserve is not None else (args.image_size > 512)
     grad_checkpointing = bool(
         args.grad_checkpointing
@@ -578,6 +584,13 @@ def main() -> None:
         kd_suffix = ""
     has_graph_priors = args.architecture in ("sdpa", "unified_vit")
     ablation_tags = []
+    if (
+        use_image_features
+        and args.architecture in ("sdpa", "query2label")
+        and args.graph_grid_size is not None
+        and args.graph_grid_size != (args.image_size // args.patch_size)
+    ):
+        ablation_tags.append(f"g{args.graph_grid_size}")
     if has_graph_priors:
         if args.architecture == "unified_vit" and args.fusion_start_layer > 0:
             ablation_tags.append(f"f{args.fusion_start_layer}")
@@ -886,7 +899,10 @@ def main() -> None:
     if args.architecture == "late_fusion_mlp":
         model = LateFusionModel(**common_model_kwargs).to(device)
     elif args.architecture == "query2label":
-        model = Query2LabelModel(**common_model_kwargs).to(device)
+        model = Query2LabelModel(
+            **common_model_kwargs,
+            graph_grid_size=args.graph_grid_size,
+        ).to(device)
     elif args.architecture == "unified_vit":
         model = UnifiedMultimodalGraphTransformer(
             **common_model_kwargs,
@@ -909,6 +925,7 @@ def main() -> None:
             use_gaussian_bias=args.gaussian_bias,
             use_demo_corr=args.demo_corr,
             use_label_corr=args.label_corr,
+            graph_grid_size=args.graph_grid_size,
         ).to(device)
 
     if args.compile and os.name != "nt":
@@ -931,8 +948,9 @@ def main() -> None:
             f"  • Late-Fusion MLP: {n_patch_nodes} patches (mean-pooled) + {n_demo_nodes} patient vars -> {n_label_nodes} outputs"
         )
     elif args.architecture == "query2label":
+        grid_note = f" ({raw_model.grid_h}x{raw_model.grid_w} grid)" if use_image_features else ""
         print(
-            f"  • Query2Label Decoder: {n_label_nodes} label queries -> {n_patch_nodes} patches + {n_demo_nodes} patient vars memory"
+            f"  • Query2Label Decoder: {n_label_nodes} label queries -> {n_patch_nodes} patches{grid_note} + {n_demo_nodes} patient vars memory"
         )
     elif args.architecture == "unified_vit":
         final_note = " (final layer: label-only queries)" if args.label_only_final else ""
@@ -947,8 +965,9 @@ def main() -> None:
         )
     else:
         final_note = " (final layer: label-only queries)" if args.label_only_final else ""
+        grid_note = f" ({raw_model.grid_h}x{raw_model.grid_w} grid)" if use_image_features else ""
         print(
-            f"  • Fully-Connected SDPA Nodes: {n_patch_nodes} patches + {n_demo_nodes} patient vars + {n_label_nodes} labels = {n_total_nodes} nodes{final_note}"
+            f"  • Fully-Connected SDPA Nodes: {n_patch_nodes} patches{grid_note} + {n_demo_nodes} patient vars + {n_label_nodes} labels = {n_total_nodes} nodes{final_note}"
         )
     print(f"  • Parameters: {total_params:,} total | {trainable_params:,} trainable\n")
 
@@ -1080,6 +1099,7 @@ def main() -> None:
         "epochs": args.epochs,
         "image_size": args.image_size,
         "patch_size": args.patch_size,
+        "graph_grid_size": getattr(raw_model, "graph_grid_size", None) if use_image_features else None,
         "aspect_preserve": aspect_preserve,
         "image_dir": str(image_dir),
         "norm_mean": mean,

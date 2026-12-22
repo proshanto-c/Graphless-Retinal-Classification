@@ -42,6 +42,47 @@ def _build_2d_sincos_pos_embed(grid_h: int, grid_w: int, hidden_dim: int) -> tor
     return torch.cat([emb_y, emb_x], dim=-1).unsqueeze(0)
 
 
+def _pool_patch_tokens(
+    tokens: torch.Tensor,
+    src_h: int,
+    src_w: int,
+    dst_h: int,
+    dst_w: int,
+) -> torch.Tensor:
+    """Spatially pools patch tokens [N, src_h*src_w, C] to [N, dst_h*dst_w, C]."""
+    if (src_h, src_w) == (dst_h, dst_w):
+        return tokens
+    bsz, _, ch = tokens.shape
+    grid = tokens.transpose(1, 2).reshape(bsz, ch, src_h, src_w)
+    pooled = F.adaptive_avg_pool2d(grid, (dst_h, dst_w))
+    return pooled.flatten(2).transpose(1, 2)
+
+
+def _resolve_graph_grid(
+    image_size: int,
+    patch_size: int,
+    graph_grid_size: Optional[int],
+) -> Tuple[int, int, int, int, Optional[int]]:
+    """Validates and resolves (backbone_h, backbone_w, graph_h, graph_w, graph_grid_size)."""
+    if image_size % patch_size != 0:
+        raise ValueError(
+            f"image_size ({image_size}) must be divisible by patch_size ({patch_size})."
+        )
+    backbone_grid = image_size // patch_size
+    if graph_grid_size is None:
+        return backbone_grid, backbone_grid, backbone_grid, backbone_grid, None
+    g = int(graph_grid_size)
+    if g < 1 or g > backbone_grid:
+        raise ValueError(
+            f"graph_grid_size ({g}) must be in [1, {backbone_grid}] for image_size={image_size}, patch_size={patch_size}."
+        )
+    if image_size % g != 0:
+        raise ValueError(
+            f"image_size ({image_size}) must be divisible by graph_grid_size ({g}) for exact spatial patch mapping."
+        )
+    return backbone_grid, backbone_grid, g, g, g
+
+
 class ViTPatchEmbed(nn.Module):
     """
     Direct ViT-style non-overlapping patchification and linear projection
@@ -54,16 +95,14 @@ class ViTPatchEmbed(nn.Module):
         patch_size: int = 32,
         in_channels: int = 3,
         hidden_dim: int = 128,
+        graph_grid_size: Optional[int] = None,
     ) -> None:
         super().__init__()
-        if image_size % patch_size != 0:
-            raise ValueError(
-                f"image_size ({image_size}) must be divisible by patch_size ({patch_size})."
-            )
+        self.backbone_grid_h, self.backbone_grid_w, self.grid_h, self.grid_w, self.graph_grid_size = (
+            _resolve_graph_grid(image_size, patch_size, graph_grid_size)
+        )
         self.image_size = image_size
         self.patch_size = patch_size
-        self.grid_h = image_size // patch_size
-        self.grid_w = image_size // patch_size
         self.n_patches = self.grid_h * self.grid_w
 
         self.proj = nn.Conv2d(in_channels, hidden_dim, kernel_size=patch_size, stride=patch_size)
@@ -76,8 +115,9 @@ class ViTPatchEmbed(nn.Module):
                 f"Expected image spatial dims ({self.image_size}, {self.image_size}), "
                 f"got {tuple(imgs.shape[-2:])}."
             )
-        # [N, C, H, W] -> [N, D, grid_h, grid_w] -> [N, n_patches, D]
+        # [N, C, H, W] -> [N, D, backbone_grid_h, backbone_grid_w] -> [N, n_patches, D]
         x = self.proj(imgs).flatten(2).transpose(1, 2)
+        x = _pool_patch_tokens(x, self.backbone_grid_h, self.backbone_grid_w, self.grid_h, self.grid_w)
         return self.norm(x) + self.pos_embed.to(dtype=x.dtype)
 
 
@@ -94,12 +134,12 @@ class ConvStemPatchEmbed(nn.Module):
         patch_size: int = 32,
         in_channels: int = 3,
         hidden_dim: int = 128,
+        graph_grid_size: Optional[int] = None,
     ) -> None:
         super().__init__()
-        if image_size % patch_size != 0:
-            raise ValueError(
-                f"image_size ({image_size}) must be divisible by patch_size ({patch_size})."
-            )
+        self.backbone_grid_h, self.backbone_grid_w, self.grid_h, self.grid_w, self.graph_grid_size = (
+            _resolve_graph_grid(image_size, patch_size, graph_grid_size)
+        )
         if patch_size < 2 or (patch_size & (patch_size - 1)) != 0:
             raise ValueError(
                 f"ConvStemPatchEmbed requires patch_size to be a power of 2 >= 2, got {patch_size}."
@@ -107,8 +147,6 @@ class ConvStemPatchEmbed(nn.Module):
 
         self.image_size = image_size
         self.patch_size = patch_size
-        self.grid_h = image_size // patch_size
-        self.grid_w = image_size // patch_size
         self.n_patches = self.grid_h * self.grid_w
 
         num_stages = int(math.log2(patch_size))
@@ -135,8 +173,9 @@ class ConvStemPatchEmbed(nn.Module):
                 f"Expected image spatial dims ({self.image_size}, {self.image_size}), "
                 f"got {tuple(imgs.shape[-2:])}."
             )
-        # [N, C, H, W] -> [N, D, grid_h, grid_w] -> [N, n_patches, D]
+        # [N, C, H, W] -> [N, D, backbone_grid_h, backbone_grid_w] -> [N, n_patches, D]
         x = self.stem(imgs).flatten(2).transpose(1, 2)
+        x = _pool_patch_tokens(x, self.backbone_grid_h, self.backbone_grid_w, self.grid_h, self.grid_w)
         return self.norm(x) + self.pos_embed.to(dtype=x.dtype)
 
 
@@ -204,8 +243,12 @@ class PretrainedViTPatchEmbed(nn.Module):
         freeze_backbone: bool = False,
         grad_checkpointing: bool = False,
         drop_path_rate: float = 0.0,
+        graph_grid_size: Optional[int] = None,
     ) -> None:
         super().__init__()
+        self.backbone_grid_h, self.backbone_grid_w, self.grid_h, self.grid_w, self.graph_grid_size = (
+            _resolve_graph_grid(image_size, patch_size, graph_grid_size)
+        )
         self.backbone = _load_timm_vit_backbone(
             model_name=model_name,
             image_size=image_size,
@@ -216,8 +259,6 @@ class PretrainedViTPatchEmbed(nn.Module):
         )
         self.image_size = image_size
         self.patch_size = patch_size
-        self.grid_h = image_size // patch_size
-        self.grid_w = image_size // patch_size
         self.n_patches = self.grid_h * self.grid_w
         self.freeze_backbone = freeze_backbone
 
@@ -250,6 +291,13 @@ class PretrainedViTPatchEmbed(nn.Module):
         else:
             feats = self.backbone.forward_features(imgs)
         patch_tokens = feats[:, self.backbone.num_prefix_tokens :, :]
+        patch_tokens = _pool_patch_tokens(
+            patch_tokens,
+            self.backbone_grid_h,
+            self.backbone_grid_w,
+            self.grid_h,
+            self.grid_w,
+        )
         return self.norm(self.proj(patch_tokens))
 
     def forward_with_attention(self, imgs: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
@@ -493,6 +541,7 @@ def build_patch_embed(
     drop_path_rate: float = 0.0,
     retfound_model_name: str = "hf-hub:bitfount/RETFound_MAE",
     vit_small_model_name: str = "vit_small_patch16_384.augreg_in21k_ft_in1k",
+    graph_grid_size: Optional[int] = None,
 ) -> nn.Module:
     """Factory for image patch tokenizers shared between SDPA and baseline models."""
     if image_encoder == "conv_stem":
@@ -501,6 +550,7 @@ def build_patch_embed(
             patch_size=patch_size,
             in_channels=in_channels,
             hidden_dim=hidden_dim,
+            graph_grid_size=graph_grid_size,
         )
     if image_encoder == "vit_patchify":
         return ViTPatchEmbed(
@@ -508,6 +558,7 @@ def build_patch_embed(
             patch_size=patch_size,
             in_channels=in_channels,
             hidden_dim=hidden_dim,
+            graph_grid_size=graph_grid_size,
         )
     if image_encoder == "retfound_mae":
         return PretrainedViTPatchEmbed(
@@ -520,6 +571,7 @@ def build_patch_embed(
             freeze_backbone=freeze_image_backbone,
             grad_checkpointing=grad_checkpointing,
             drop_path_rate=drop_path_rate,
+            graph_grid_size=graph_grid_size,
         )
     if image_encoder == "vit_small_patch16":
         return PretrainedViTPatchEmbed(
@@ -532,6 +584,7 @@ def build_patch_embed(
             freeze_backbone=freeze_image_backbone,
             grad_checkpointing=grad_checkpointing,
             drop_path_rate=drop_path_rate,
+            graph_grid_size=graph_grid_size,
         )
     raise ValueError(
         "image_encoder must be 'conv_stem', 'vit_patchify', 'retfound_mae', or 'vit_small_patch16'"
@@ -561,6 +614,7 @@ class _BaseMultimodalEncoder(nn.Module):
         retfound_model_name: str,
         vit_small_model_name: str,
         build_patch_encoder: bool = True,
+        graph_grid_size: Optional[int] = None,
     ) -> None:
         self.use_context = use_context
         self.use_image_features = use_image_features
@@ -576,15 +630,22 @@ class _BaseMultimodalEncoder(nn.Module):
                 "At least one active input modality (use_image_features or use_context with specs) is required."
             )
 
-        if self.use_image_features and image_size % patch_size != 0:
-            raise ValueError(
-                f"image_size ({image_size}) must be divisible by patch_size ({patch_size})."
-            )
-
         self.image_size = image_size
         self.patch_size = patch_size
-        self.grid_h = self.image_size // self.patch_size
-        self.grid_w = self.image_size // self.patch_size
+        if self.use_image_features:
+            (
+                self.backbone_grid_h,
+                self.backbone_grid_w,
+                self.grid_h,
+                self.grid_w,
+                self.graph_grid_size,
+            ) = _resolve_graph_grid(image_size, patch_size, graph_grid_size)
+        else:
+            self.backbone_grid_h = image_size // patch_size
+            self.backbone_grid_w = image_size // patch_size
+            self.grid_h = self.backbone_grid_h
+            self.grid_w = self.backbone_grid_w
+            self.graph_grid_size = None
         self.n_patches = self.grid_h * self.grid_w
 
         if self.use_image_features and build_patch_encoder:
@@ -600,6 +661,7 @@ class _BaseMultimodalEncoder(nn.Module):
                 drop_path_rate=drop_path_rate,
                 retfound_model_name=retfound_model_name,
                 vit_small_model_name=vit_small_model_name,
+                graph_grid_size=self.graph_grid_size,
             )
         else:
             self.patch_embed = None
@@ -717,6 +779,7 @@ class PatientGraphModel(_BaseMultimodalEncoder):
         use_gaussian_bias: bool = True,
         use_demo_corr: bool = True,
         use_label_corr: bool = True,
+        graph_grid_size: Optional[int] = None,
     ) -> None:
         super().__init__()
         self._init_multimodal_encoders(
@@ -737,6 +800,7 @@ class PatientGraphModel(_BaseMultimodalEncoder):
             drop_path_rate=drop_path_rate,
             retfound_model_name=retfound_model_name,
             vit_small_model_name=vit_small_model_name,
+            graph_grid_size=graph_grid_size,
         )
         self.label_only_final = label_only_final
         self.use_edge_type_bias = use_edge_type_bias
@@ -979,9 +1043,10 @@ class LateFusionModel(_BaseMultimodalEncoder):
         drop_path_rate: float = 0.0,
         retfound_model_name: str = "hf-hub:bitfount/RETFound_MAE",
         vit_small_model_name: str = "vit_small_patch16_384.augreg_in21k_ft_in1k",
+        graph_grid_size: Optional[int] = None,
     ) -> None:
         super().__init__()
-        del heads  # Accepted for uniform signature with PatientGraphModel.
+        del heads, graph_grid_size  # Accepted for uniform signature with PatientGraphModel.
         self._init_multimodal_encoders(
             num_labels=num_labels,
             demographic_specs=demographic_specs,
@@ -1108,6 +1173,7 @@ class Query2LabelModel(_BaseMultimodalEncoder):
         drop_path_rate: float = 0.0,
         retfound_model_name: str = "hf-hub:bitfount/RETFound_MAE",
         vit_small_model_name: str = "vit_small_patch16_384.augreg_in21k_ft_in1k",
+        graph_grid_size: Optional[int] = None,
     ) -> None:
         super().__init__()
         if hidden_dim % heads != 0:
@@ -1132,6 +1198,7 @@ class Query2LabelModel(_BaseMultimodalEncoder):
             drop_path_rate=drop_path_rate,
             retfound_model_name=retfound_model_name,
             vit_small_model_name=vit_small_model_name,
+            graph_grid_size=graph_grid_size,
         )
 
         self.label_token = nn.Embedding(num_labels, hidden_dim)
@@ -1401,6 +1468,7 @@ class UnifiedMultimodalGraphTransformer(_BaseMultimodalEncoder):
         use_demo_corr: bool = True,
         use_label_corr: bool = True,
         fusion_start_layer: int = 0,
+        graph_grid_size: Optional[int] = None,
     ) -> None:
         super().__init__()
         del hidden_dim, num_layers, heads, ffn_mult  # Determined by pretrained ViT backbone.
@@ -1409,6 +1477,11 @@ class UnifiedMultimodalGraphTransformer(_BaseMultimodalEncoder):
         if image_encoder not in ("vit_small_patch16", "retfound_mae"):
             raise ValueError(
                 "UnifiedMultimodalGraphTransformer requires image_encoder in ('vit_small_patch16', 'retfound_mae')."
+            )
+        if graph_grid_size is not None and int(graph_grid_size) != (image_size // patch_size):
+            raise ValueError(
+                f"UnifiedMultimodalGraphTransformer does not support post-ViT graph_grid_size pooling "
+                f"(got {graph_grid_size}, expected {image_size // patch_size} or None)."
             )
 
         model_name = retfound_model_name if image_encoder == "retfound_mae" else vit_small_model_name

@@ -163,6 +163,8 @@ def load_run_artifacts(
     use_image_features = bool(cfg.get("use_image_features", True))
     image_size = int(cfg.get("image_size", 512))
     patch_size = int(cfg.get("patch_size", 16))
+    raw_graph_grid = cfg.get("graph_grid_size")
+    graph_grid_size = int(raw_graph_grid) if raw_graph_grid is not None else None
     aspect_preserve = bool(cfg.get("aspect_preserve", False))
     image_encoder = cfg.get("image_encoder") or "vit_small_patch16"
     labels = list(cfg.get("labels") or MULTILABEL_TARGETS)
@@ -213,7 +215,7 @@ def load_run_artifacts(
     if arch_family == "late_fusion_mlp":
         model: nn.Module = LateFusionModel(**common_kwargs)
     elif arch_family == "query2label":
-        model = Query2LabelModel(**common_kwargs)
+        model = Query2LabelModel(**common_kwargs, graph_grid_size=graph_grid_size)
     elif arch_family == "unified_vit":
         model = UnifiedMultimodalGraphTransformer(
             **common_kwargs,
@@ -236,6 +238,7 @@ def load_run_artifacts(
             use_gaussian_bias=bool(cfg.get("use_gaussian_bias", True)),
             use_demo_corr=bool(cfg.get("use_demo_corr", True)),
             use_label_corr=bool(cfg.get("use_label_corr", True)),
+            graph_grid_size=graph_grid_size,
         )
 
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)

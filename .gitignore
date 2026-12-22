@@ -58,6 +58,8 @@ README.md
 !train_poc_multilabel.py
 !run_phase2_ablations.py
 !eval_cohort_faithfulness.py
+!tune_optuna.py
+!submit_optuna_tuning.sh
 
 # 8. Core Model Architecture & Shared Utilities
 !gnn/
