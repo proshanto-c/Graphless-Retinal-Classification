@@ -127,6 +127,8 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-grad-norm", type=float, default=None, help="Optional gradient norm clip (defaults to 1.0 for pretrained ViT encoders, disabled otherwise).")
     p.add_argument("--num-layers", type=int, default=3)
     p.add_argument("--heads", type=int, default=2)
+    p.add_argument("--ffn-mult", type=int, default=2, help="FFN / MLP width multiplier (e.g. 2 or 4) for sdpa, query2label, and late_fusion_mlp.")
+    p.add_argument("--prior-init-scale", type=float, default=None, help="Initial per-head scale for structural graph priors (defaults to 1.0 for sdpa, 0.0 for unified_vit).")
     p.add_argument("--epochs", type=int, default=150)
     p.add_argument("--batch-size", type=int, default=32)
 
@@ -895,6 +897,7 @@ def main() -> None:
         freeze_image_backbone=args.freeze_backbone,
         grad_checkpointing=grad_checkpointing,
         drop_path_rate=args.drop_path_rate,
+        ffn_mult=args.ffn_mult,
     )
     if args.architecture == "late_fusion_mlp":
         model = LateFusionModel(**common_model_kwargs).to(device)
@@ -914,6 +917,7 @@ def main() -> None:
             use_demo_corr=args.demo_corr,
             use_label_corr=args.label_corr,
             fusion_start_layer=args.fusion_start_layer,
+            prior_init_scale=(args.prior_init_scale if args.prior_init_scale is not None else 0.0),
         ).to(device)
     else:
         model = PatientGraphModel(
@@ -926,6 +930,7 @@ def main() -> None:
             use_demo_corr=args.demo_corr,
             use_label_corr=args.label_corr,
             graph_grid_size=args.graph_grid_size,
+            prior_init_scale=(args.prior_init_scale if args.prior_init_scale is not None else 1.0),
         ).to(device)
 
     if args.compile and os.name != "nt":
@@ -1073,6 +1078,8 @@ def main() -> None:
         "hidden_dim": int(raw_model.hidden_dim),
         "num_layers": int(getattr(raw_model, "depth", args.num_layers)),
         "heads": int(getattr(raw_model, "num_heads", args.heads)),
+        "ffn_mult": int(getattr(raw_model, "ffn_mult", args.ffn_mult)) if args.architecture != "unified_vit" else None,
+        "prior_init_scale": float(raw_model.prior_init_scale) if has_graph_priors else None,
         "dropout": args.dropout,
         "learning_rate": args.lr,
         "backbone_lr": backbone_lr if (is_pretrained_vit and use_image_features and not args.freeze_backbone) else None,

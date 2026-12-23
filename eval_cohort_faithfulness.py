@@ -194,6 +194,8 @@ def load_run_artifacts(
         transform=eval_transform if use_image_features else None,
     )
 
+    ffn_mult = int(cfg.get("ffn_mult") or 2)
+    raw_prior_scale = cfg.get("prior_init_scale")
     common_kwargs = dict(
         num_labels=len(labels),
         demographic_specs=demo_specs,
@@ -206,6 +208,7 @@ def load_run_artifacts(
         image_size=image_size,
         patch_size=patch_size,
         image_encoder=image_encoder,
+        ffn_mult=ffn_mult,
         pretrained_encoder=False,
         freeze_image_backbone=bool(cfg.get("freeze_backbone", False)),
         grad_checkpointing=False,
@@ -227,6 +230,7 @@ def load_run_artifacts(
             use_demo_corr=bool(cfg.get("use_demo_corr", True)),
             use_label_corr=bool(cfg.get("use_label_corr", True)),
             fusion_start_layer=int(cfg.get("fusion_start_layer") or 0),
+            prior_init_scale=(float(raw_prior_scale) if raw_prior_scale is not None else 0.0),
         )
     else:
         model = PatientGraphModel(
@@ -239,6 +243,7 @@ def load_run_artifacts(
             use_demo_corr=bool(cfg.get("use_demo_corr", True)),
             use_label_corr=bool(cfg.get("use_label_corr", True)),
             graph_grid_size=graph_grid_size,
+            prior_init_scale=(float(raw_prior_scale) if raw_prior_scale is not None else 1.0),
         )
 
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)

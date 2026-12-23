@@ -353,6 +353,7 @@ class DenseGraphAttention(nn.Module):
         use_gaussian_bias: bool = True,
         use_demo_corr: bool = True,
         use_label_corr: bool = True,
+        prior_init_scale: float = 1.0,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -399,13 +400,13 @@ class DenseGraphAttention(nn.Module):
 
         # Per-head scaling for continuous structural edge priors (disabled components have no Parameter)
         self.patch_bias_scale: Optional[nn.Parameter] = (
-            nn.Parameter(torch.ones(1, heads, 1, 1)) if self.use_gaussian_bias else None
+            nn.Parameter(torch.full((1, heads, 1, 1), float(prior_init_scale))) if self.use_gaussian_bias else None
         )
         self.demo_bias_scale: Optional[nn.Parameter] = (
-            nn.Parameter(torch.ones(1, heads, 1, 1)) if self.use_demo_corr else None
+            nn.Parameter(torch.full((1, heads, 1, 1), float(prior_init_scale))) if self.use_demo_corr else None
         )
         self.label_bias_scale: Optional[nn.Parameter] = (
-            nn.Parameter(torch.ones(1, heads, 1, 1)) if self.use_label_corr else None
+            nn.Parameter(torch.full((1, heads, 1, 1), float(prior_init_scale))) if self.use_label_corr else None
         )
 
     def forward(
@@ -780,6 +781,7 @@ class PatientGraphModel(_BaseMultimodalEncoder):
         use_demo_corr: bool = True,
         use_label_corr: bool = True,
         graph_grid_size: Optional[int] = None,
+        prior_init_scale: float = 1.0,
     ) -> None:
         super().__init__()
         self._init_multimodal_encoders(
@@ -807,6 +809,8 @@ class PatientGraphModel(_BaseMultimodalEncoder):
         self.use_gaussian_bias = use_gaussian_bias
         self.use_demo_corr = use_demo_corr
         self.use_label_corr = use_label_corr
+        self.ffn_mult = int(ffn_mult)
+        self.prior_init_scale = float(prior_init_scale)
 
         # Fixed ordering of active node types
         active_types = []
@@ -867,6 +871,7 @@ class PatientGraphModel(_BaseMultimodalEncoder):
                 use_gaussian_bias=self.use_gaussian_bias,
                 use_demo_corr=self.use_demo_corr,
                 use_label_corr=self.use_label_corr,
+                prior_init_scale=self.prior_init_scale,
             )
             for layer_idx in range(num_layers)
         ])
@@ -1082,7 +1087,8 @@ class LateFusionModel(_BaseMultimodalEncoder):
         fused_dim = (hidden_dim if self.use_image_features else 0) + (
             hidden_dim if self.has_context else 0
         )
-        mlp_width = hidden_dim * max(ffn_mult, 1)
+        self.ffn_mult = int(ffn_mult)
+        mlp_width = hidden_dim * max(self.ffn_mult, 1)
         mlp_layers: List[nn.Module] = []
         cur_dim = fused_dim
         for _ in range(max(num_layers - 1, 1)):
@@ -1201,12 +1207,13 @@ class Query2LabelModel(_BaseMultimodalEncoder):
             graph_grid_size=graph_grid_size,
         )
 
+        self.ffn_mult = int(ffn_mult)
         self.label_token = nn.Embedding(num_labels, hidden_dim)
         self.decoder_layers = nn.ModuleList([
             nn.TransformerDecoderLayer(
                 d_model=hidden_dim,
                 nhead=heads,
-                dim_feedforward=hidden_dim * max(ffn_mult, 1),
+                dim_feedforward=hidden_dim * max(self.ffn_mult, 1),
                 dropout=dropout,
                 activation="gelu",
                 batch_first=True,
@@ -1469,6 +1476,7 @@ class UnifiedMultimodalGraphTransformer(_BaseMultimodalEncoder):
         use_label_corr: bool = True,
         fusion_start_layer: int = 0,
         graph_grid_size: Optional[int] = None,
+        prior_init_scale: float = 0.0,
     ) -> None:
         super().__init__()
         del hidden_dim, num_layers, heads, ffn_mult  # Determined by pretrained ViT backbone.
@@ -1510,6 +1518,7 @@ class UnifiedMultimodalGraphTransformer(_BaseMultimodalEncoder):
         self.use_gaussian_bias = bool(use_gaussian_bias)
         self.use_demo_corr = bool(use_demo_corr)
         self.use_label_corr = bool(use_label_corr)
+        self.prior_init_scale = float(prior_init_scale)
 
         # Warm-start label tokens from pretrained CLS token (+ its pos_embed) and strip prefix tokens
         # so the backbone carries zero unused parameters and exact spatial patch positional embeddings.
@@ -1623,7 +1632,7 @@ class UnifiedMultimodalGraphTransformer(_BaseMultimodalEncoder):
                 use_gaussian_bias=self.use_gaussian_bias,
                 use_demo_corr=self.use_demo_corr,
                 use_label_corr=self.use_label_corr,
-                init_scale=0.0,
+                init_scale=self.prior_init_scale,
             )
             for layer_idx in range(self.fusion_start_layer, self.depth)
         ])

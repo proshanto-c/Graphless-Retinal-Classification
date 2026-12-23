@@ -113,7 +113,7 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--image-size", type=int, default=512)
     p.add_argument("--patch-size", type=int, default=16)
     p.add_argument("--batch-size", type=int, default=16)
-    p.add_argument("--epochs", type=int, default=35)
+    p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--early-stopping-patience", type=int, default=0)
     p.add_argument("--teacher-model", type=str, default="retfound_mae", choices=["retfound_mae", "none"])
     p.add_argument("--teacher-image-size", type=int, default=224)
@@ -127,7 +127,7 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     # Distributed Optuna Controls
     p.add_argument("--study-name", type=str, default=None, help="Optuna study name (default: optuna_<arch>_<modality>_s<seed>).")
-    p.add_argument("--total-trials", type=int, default=24, help="Total global trial budget across all splits.")
+    p.add_argument("--total-trials", type=int, default=54, help="Total global trial budget across all splits.")
     p.add_argument("--split-total", type=int, default=1, help="Total number of worker shards.")
     p.add_argument("--split-index", type=int, default=None, help="Single shard index to run (e.g. SLURM_ARRAY_TASK_ID).")
     p.add_argument("--split-indices", type=int, nargs="+", default=None, help="Multiple shard indices to run sequentially (e.g. 0 1 on local PC).")
@@ -184,7 +184,12 @@ def _create_optuna_storage(storage_arg: str, output_dir: Path) -> Any:
 
 def _build_sampler(name: str, seed: int) -> optuna.samplers.BaseSampler:
     if name == "tpe":
-        return optuna.samplers.TPESampler(seed=seed, multivariate=True, n_startup_trials=6)
+        return optuna.samplers.TPESampler(
+            seed=seed,
+            multivariate=True,
+            constant_liar=True,
+            n_startup_trials=8,
+        )
     if name == "qmc":
         return optuna.samplers.QMCSampler(seed=seed)
     return optuna.samplers.RandomSampler(seed=seed)
@@ -218,7 +223,9 @@ def _graph_grid_choices(
         return []
     native = image_size // patch_size
     min_g = max(4, int(teacher_spatial_grid)) if use_kd else 4
-    candidates = sorted({g for g in (8, 16, 32, native) if min_g <= g <= native and image_size % g == 0})
+    candidates = sorted({g for g in (4, 8, 16) if min_g <= g <= native and image_size % g == 0})
+    if not candidates and min_g <= native and image_size % native == 0:
+        candidates = [native]
     return candidates
 
 
@@ -231,17 +238,17 @@ def get_search_distributions(
     patch_size: int = 16,
     teacher_spatial_grid: int = 4,
 ) -> Dict[str, BaseDistribution]:
-    """Exact Optuna distributions for sampling and safe cross-machine record import."""
+    """Exact Optuna v2 distributions for sampling and safe cross-machine record import."""
     dists: Dict[str, BaseDistribution] = {
         "lr": FloatDistribution(5e-5, 8e-4, log=True),
-        "dropout": FloatDistribution(0.10, 0.40, step=0.05),
+        "dropout": FloatDistribution(0.10, 0.45, step=0.05),
         "weight_decay": FloatDistribution(0.01, 0.15, log=True),
         "ema_decay": CategoricalDistribution([0.0, 0.99, 0.995]),
         "warmup_epochs": CategoricalDistribution([3, 5]),
     }
     if is_pretrained_vit and use_image_features:
-        dists["backbone_lr"] = FloatDistribution(5e-6, 8e-5, log=True)
-        dists["drop_path_rate"] = CategoricalDistribution([0.0, 0.05, 0.1, 0.15, 0.2])
+        dists["backbone_lr"] = FloatDistribution(2e-6, 8e-5, log=True)
+        dists["drop_path_rate"] = CategoricalDistribution([0.0, 0.05, 0.1, 0.15, 0.2, 0.25])
     if use_kd:
         dists["kd_feat_weight"] = CategoricalDistribution([0.0, 0.2, 0.5, 1.0])
     if architecture == "unified_vit":
@@ -249,6 +256,9 @@ def get_search_distributions(
     else:
         dists["dim_heads"] = CategoricalDistribution(["192x3", "256x4", "384x6"])
         dists["num_layers"] = CategoricalDistribution([1, 2, 3])
+        dists["ffn_mult"] = CategoricalDistribution([2, 4])
+    if architecture in ("sdpa", "unified_vit"):
+        dists["prior_init_scale"] = CategoricalDistribution([0.0, 0.5, 1.0])
     grid_choices = _graph_grid_choices(architecture, use_image_features, image_size, patch_size, teacher_spatial_grid, use_kd)
     if len(grid_choices) > 1:
         dists["graph_grid_size"] = CategoricalDistribution(grid_choices)
@@ -265,17 +275,17 @@ def sample_hyperparams(
     patch_size: int = 16,
     teacher_spatial_grid: int = 4,
 ) -> Dict[str, Any]:
-    """Samples one hyperparameter dict from the equal-budget search space."""
+    """Samples one hyperparameter dict from the equal-budget v2 search space."""
     params: Dict[str, Any] = {
         "lr": float(trial.suggest_float("lr", 5e-5, 8e-4, log=True)),
-        "dropout": float(trial.suggest_float("dropout", 0.10, 0.40, step=0.05)),
+        "dropout": float(trial.suggest_float("dropout", 0.10, 0.45, step=0.05)),
         "weight_decay": float(trial.suggest_float("weight_decay", 0.01, 0.15, log=True)),
         "ema_decay": float(trial.suggest_categorical("ema_decay", [0.0, 0.99, 0.995])),
         "warmup_epochs": int(trial.suggest_categorical("warmup_epochs", [3, 5])),
     }
     if is_pretrained_vit and use_image_features:
-        params["backbone_lr"] = float(trial.suggest_float("backbone_lr", 5e-6, 8e-5, log=True))
-        params["drop_path_rate"] = float(trial.suggest_categorical("drop_path_rate", [0.0, 0.05, 0.1, 0.15, 0.2]))
+        params["backbone_lr"] = float(trial.suggest_float("backbone_lr", 2e-6, 8e-5, log=True))
+        params["drop_path_rate"] = float(trial.suggest_categorical("drop_path_rate", [0.0, 0.05, 0.1, 0.15, 0.2, 0.25]))
     else:
         params["backbone_lr"] = None
         params["drop_path_rate"] = 0.0
@@ -291,6 +301,7 @@ def sample_hyperparams(
         params["hidden_dim"] = 384
         params["heads"] = 6
         params["num_layers"] = 12
+        params["ffn_mult"] = None
     else:
         dh = str(trial.suggest_categorical("dim_heads", ["192x3", "256x4", "384x6"]))
         h_dim, h_heads = _parse_dim_heads(dh)
@@ -298,7 +309,13 @@ def sample_hyperparams(
         params["hidden_dim"] = h_dim
         params["heads"] = h_heads
         params["num_layers"] = int(trial.suggest_categorical("num_layers", [1, 2, 3]))
+        params["ffn_mult"] = int(trial.suggest_categorical("ffn_mult", [2, 4]))
         params["fusion_start_layer"] = None
+
+    if architecture in ("sdpa", "unified_vit"):
+        params["prior_init_scale"] = float(trial.suggest_categorical("prior_init_scale", [0.0, 0.5, 1.0]))
+    else:
+        params["prior_init_scale"] = None
 
     grid_choices = _graph_grid_choices(architecture, use_image_features, image_size, patch_size, teacher_spatial_grid, use_kd)
     if len(grid_choices) > 1:
@@ -317,17 +334,17 @@ def get_anchor_configs(
     patch_size: int = 16,
     teacher_spatial_grid: int = 4,
 ) -> List[Dict[str, Any]]:
-    """Four informative baseline/anchor configurations assigned deterministically to slots 0..3."""
+    """Four v1-informed anchor configurations assigned deterministically to slots 0..3."""
     grid_choices = _graph_grid_choices(architecture, use_image_features, image_size, patch_size, teacher_spatial_grid, use_kd)
     raw_anchors = [
-        # Anchor 0: exact Phase 2 default baseline (32x32 native grid)
-        dict(lr=1e-4, backbone_lr=3e-5, dropout=0.15, weight_decay=0.05, drop_path_rate=0.1, ema_decay=0.995, kd_feat_weight=0.5, warmup_epochs=5, dim_heads="192x3", num_layers=3, fusion_start_layer=0, graph_grid_size=32),
-        # Anchor 1: faster head LR / slower backbone / wider native ViT-S dim (16x16 grid)
-        dict(lr=3e-4, backbone_lr=2e-5, dropout=0.25, weight_decay=0.05, drop_path_rate=0.1, ema_decay=0.99, kd_feat_weight=0.5, warmup_epochs=3, dim_heads="384x6", num_layers=2, fusion_start_layer=9, graph_grid_size=16),
-        # Anchor 2: stronger regularization + native dim (8x8 coarse anatomical grid)
-        dict(lr=2e-4, backbone_lr=1.5e-5, dropout=0.30, weight_decay=0.10, drop_path_rate=0.15, ema_decay=0.995, kd_feat_weight=0.5, warmup_epochs=5, dim_heads="384x6", num_layers=3, fusion_start_layer=6, graph_grid_size=8),
-        # Anchor 3: no-EMA fast convergence (16x16 grid)
-        dict(lr=3e-4, backbone_lr=3e-5, dropout=0.20, weight_decay=0.05, drop_path_rate=0.1, ema_decay=0.0, kd_feat_weight=0.2, warmup_epochs=3, dim_heads="256x4", num_layers=2, fusion_start_layer=9, graph_grid_size=16),
+        # Anchor 0: v1 SDPA winner (16x16 grid, L3, full prior scale, slow backbone)
+        dict(lr=2.8e-4, backbone_lr=8.5e-6, dropout=0.30, weight_decay=0.06, drop_path_rate=0.15, ema_decay=0.995, kd_feat_weight=0.5, warmup_epochs=5, dim_heads="384x6", num_layers=3, ffn_mult=2, fusion_start_layer=9, graph_grid_size=16, prior_init_scale=1.0),
+        # Anchor 1: v1 MLP winner style + 8x8 grid + gentle 0.5 prior
+        dict(lr=3.3e-4, backbone_lr=2.0e-5, dropout=0.30, weight_decay=0.015, drop_path_rate=0.20, ema_decay=0.99, kd_feat_weight=0.0, warmup_epochs=3, dim_heads="384x6", num_layers=2, ffn_mult=2, fusion_start_layer=6, graph_grid_size=8, prior_init_scale=0.5),
+        # Anchor 2: ffn_mult=4 + 4x4 coarse grid + zero-init prior + ultra-low bb_lr
+        dict(lr=2.0e-4, backbone_lr=5.0e-6, dropout=0.35, weight_decay=0.08, drop_path_rate=0.20, ema_decay=0.995, kd_feat_weight=0.5, warmup_epochs=5, dim_heads="384x6", num_layers=3, ffn_mult=4, fusion_start_layer=0, graph_grid_size=4, prior_init_scale=0.0),
+        # Anchor 3: no-EMA + high-dropout + ffn_mult=4 + 16x16 grid
+        dict(lr=1.5e-4, backbone_lr=1.2e-5, dropout=0.40, weight_decay=0.05, drop_path_rate=0.15, ema_decay=0.0, kd_feat_weight=0.0, warmup_epochs=3, dim_heads="384x6", num_layers=3, ffn_mult=4, fusion_start_layer=9, graph_grid_size=16, prior_init_scale=0.5),
     ]
     cleaned: List[Dict[str, Any]] = []
     for a in raw_anchors:
@@ -348,6 +365,9 @@ def get_anchor_configs(
         else:
             entry["dim_heads"] = str(a["dim_heads"])
             entry["num_layers"] = int(a["num_layers"])
+            entry["ffn_mult"] = int(a["ffn_mult"])
+        if architecture in ("sdpa", "unified_vit"):
+            entry["prior_init_scale"] = float(a["prior_init_scale"])
         if len(grid_choices) > 1:
             target_g = int(a["graph_grid_size"])
             entry["graph_grid_size"] = min(grid_choices, key=lambda g: abs(g - target_g))
@@ -482,6 +502,10 @@ def _build_train_command_str(best_rec: Dict[str, Any], is_windows: bool) -> str:
         parts.append(f"--kd-feat-weight {hp['kd_feat_weight']}")
     if best_rec["architecture"] == "unified_vit" and hp.get("fusion_start_layer") is not None:
         parts.append(f"--fusion-start-layer {hp['fusion_start_layer']}")
+    if hp.get("ffn_mult") is not None:
+        parts.append(f"--ffn-mult {hp['ffn_mult']}")
+    if hp.get("prior_init_scale") is not None:
+        parts.append(f"--prior-init-scale {hp['prior_init_scale']}")
     if hp.get("graph_grid_size") is not None:
         parts.append(f"--graph-grid-size {hp['graph_grid_size']}")
     parts.append("--eval-test")
@@ -521,8 +545,8 @@ def summarize_optuna_results(source_dirs: Sequence[Path], out_dir: Path) -> Opti
     records.sort(key=_sort_key, reverse=True)
     rows: List[Dict[str, Any]] = []
     md_lines = [
-        "| Slot | State | Anchor | BestEp/Ran | Val AUPRC | Val AUROC | Val CalF1 | Val ECE (Raw->TS) | Val Loss | LR | BB LR | Dim/H | Grid | L | Drop | WD | DP | EMA | KD_w | Warmup | Fusion |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Slot | State | Anchor | BestEp/Ran | Val AUPRC | Val AUROC | Val CalF1 | Val ECE (Raw->TS) | Val Loss | LR | BB LR | Dim/H | Grid | L | FFN | PInit | Drop | WD | DP | EMA | KD_w | Warmup | Fusion |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in records:
         hp = r.get("hyperparameters", {})
@@ -537,6 +561,8 @@ def summarize_optuna_results(source_dirs: Sequence[Path], out_dir: Path) -> Opti
         dim_h = f"{hp.get('hidden_dim')}/{hp.get('heads')}"
         g_val = hp.get("graph_grid_size")
         grid_s = f"{g_val}x{g_val}" if g_val is not None else "-"
+        ffn_s = str(hp.get("ffn_mult")) if hp.get("ffn_mult") is not None else "-"
+        pinit_s = str(hp.get("prior_init_scale")) if hp.get("prior_init_scale") is not None else "-"
         fusion_s = str(hp.get("fusion_start_layer")) if hp.get("fusion_start_layer") is not None else "-"
         ece_s = f"{fmt4(ece)}->{fmt4(ts_ece)}" if ece is not None else "N/A"
         rows.append({
@@ -562,7 +588,7 @@ def summarize_optuna_results(source_dirs: Sequence[Path], out_dir: Path) -> Opti
             f"| {r['slot_id']:03d} | {r.get('state')} | {'Y' if r.get('is_anchor') else '-'} | "
             f"{r.get('best_epoch', '-')}/{r.get('epochs_ran', '-')} | {fmt4(auprc)} | {fmt4(auroc)} | "
             f"{fmt4(calf1)} | {ece_s} | {fmt4(vloss)} | {fmt_lr(hp.get('lr'))} | {fmt_lr(hp.get('backbone_lr'))} | "
-            f"{dim_h} | {grid_s} | {hp.get('num_layers')} | {hp.get('dropout')} | {float(hp.get('weight_decay', 0.0)):.3f} | "
+            f"{dim_h} | {grid_s} | {hp.get('num_layers')} | {ffn_s} | {pinit_s} | {hp.get('dropout')} | {float(hp.get('weight_decay', 0.0)):.3f} | "
             f"{hp.get('drop_path_rate')} | {hp.get('ema_decay')} | {hp.get('kd_feat_weight')} | "
             f"{hp.get('warmup_epochs')} | {fusion_s} |"
         )
@@ -633,6 +659,7 @@ def _build_model(
         freeze_image_backbone=False,
         grad_checkpointing=grad_checkpointing,
         drop_path_rate=float(hp["drop_path_rate"]),
+        ffn_mult=int(hp["ffn_mult"]) if hp.get("ffn_mult") is not None else 2,
     )
     if args.architecture == "late_fusion_mlp":
         return LateFusionModel(**common_kwargs)
@@ -648,6 +675,7 @@ def _build_model(
             label_corr_matrix=train_dataset.label_corr_matrix,
             label_only_final=bool(args.label_only_final),
             fusion_start_layer=int(hp["fusion_start_layer"] or 0),
+            prior_init_scale=float(hp["prior_init_scale"]) if hp.get("prior_init_scale") is not None else 0.0,
         )
     return PatientGraphModel(
         **common_kwargs,
@@ -655,6 +683,7 @@ def _build_model(
         label_corr_matrix=train_dataset.label_corr_matrix,
         label_only_final=bool(args.label_only_final),
         graph_grid_size=hp.get("graph_grid_size"),
+        prior_init_scale=float(hp["prior_init_scale"]) if hp.get("prior_init_scale") is not None else 1.0,
     )
 
 
@@ -775,7 +804,8 @@ def run_single_trial(
         f"arch={args.architecture} | mod={args.modality} | lr={hp['lr']:.2e} | bb_lr={hp.get('backbone_lr')} | "
         f"dim={hp['hidden_dim']} | heads={hp['heads']} | L={hp['num_layers']} | drop={hp['dropout']} | "
         f"wd={hp['weight_decay']:.4f} | dp={hp['drop_path_rate']} | ema={ema_decay} | kd_w={eff_kd_weight} | "
-        f"warmup={warmup_epochs} | fusion_start={hp.get('fusion_start_layer')} | grid={hp.get('graph_grid_size')}"
+        f"warmup={warmup_epochs} | fusion_start={hp.get('fusion_start_layer')} | grid={hp.get('graph_grid_size')} | "
+        f"ffn_mult={hp.get('ffn_mult')} | prior_init={hp.get('prior_init_scale')}"
     )
 
     records_dir = output_dir / "trial_records"
@@ -794,6 +824,8 @@ def run_single_trial(
         "hidden_dim": int(hp["hidden_dim"]),
         "num_layers": int(hp["num_layers"]),
         "heads": int(hp["heads"]),
+        "ffn_mult": int(hp["ffn_mult"]) if hp.get("ffn_mult") is not None else None,
+        "prior_init_scale": float(hp["prior_init_scale"]) if hp.get("prior_init_scale") is not None else None,
         "dropout": float(hp["dropout"]),
         "learning_rate": float(hp["lr"]),
         "backbone_lr": hp.get("backbone_lr"),
@@ -1100,7 +1132,7 @@ def main() -> None:
     else:
         image_dir = (root / "fundus_photos_512").resolve()
 
-    args.study_name = args.study_name or f"optuna_{args.architecture}_{args.modality}_s{args.seed}"
+    args.study_name = args.study_name or f"optuna_v2_{args.architecture}_{args.modality}_ep{args.epochs}_s{args.seed}"
     output_dir = (args.output_dir or (root / "runs" / args.study_name)).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     records_dir = output_dir / "trial_records"
@@ -1230,13 +1262,15 @@ def main() -> None:
     neg_counts = np.maximum(train_targets.shape[0] - pos_counts, 1.0)
     adaptive_biases = np.log(pos_counts / neg_counts).astype(np.float32)
 
-    # 2. Initialize Distributed Optuna Study
+    # 2. Initialize Distributed Optuna Study (per-shard seed + constant_liar avoids parallel duplicates)
+    split_indices = _resolve_split_indices(args)
+    worker_seed = args.seed + 1009 * split_indices[0]
     storage = _create_optuna_storage(args.storage, output_dir)
     study = optuna.create_study(
         study_name=args.study_name,
         storage=storage,
         direction="maximize",
-        sampler=_build_sampler(args.sampler, args.seed),
+        sampler=_build_sampler(args.sampler, worker_seed),
         pruner=_build_pruner(args.pruner, args.prune_warmup_epochs),
         load_if_exists=True,
     )
@@ -1252,7 +1286,6 @@ def main() -> None:
     if args.import_records:
         import_external_records(study, args.import_records, distributions)
 
-    split_indices = _resolve_split_indices(args)
     slots = _assigned_slots(args.total_trials, args.split_total, split_indices)
     anchors = get_anchor_configs(
         args.architecture,

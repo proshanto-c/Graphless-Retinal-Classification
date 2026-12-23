@@ -61,6 +61,8 @@ README.md
 !tune_optuna.py
 !submit_optuna_tuning.sh
 !submit_prepare_kd_cache.sh
+!run_multiseed_validation.py
+!submit_multiseed_validation.sh
 
 # 8. Core Model Architecture & Shared Utilities
 !gnn/
