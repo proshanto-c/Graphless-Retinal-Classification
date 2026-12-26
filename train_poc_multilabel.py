@@ -141,7 +141,7 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--kd-alpha", type=float, default=0.5, help="Weight on teacher soft-logit distillation loss vs hard BCE loss (--teacher-checkpoint).")
     p.add_argument("--kd-temp", type=float, default=2.0, help="Distillation temperature for teacher/student logits (--teacher-checkpoint).")
     p.add_argument("--kd-feat-weight", type=float, default=None, help="Feature cosine alignment weight (defaults to 0.5 for --teacher-model, 0.2 for --teacher-checkpoint).")
-    p.add_argument("--lr-schedule", type=str, default=None, choices=["linear", "cosine"], help="LR schedule after warmup (defaults to 'cosine' with KD/vit_small_patch16, else 'linear').")
+    p.add_argument("--lr-schedule", type=str, default=None, choices=["linear", "constant", "cosine"], help="LR schedule after warmup ('constant'/'linear' holds peak LR constant after linear warmup; defaults to 'cosine' with KD/vit_small_patch16, else 'linear').")
     p.add_argument("--warmup-epochs", type=int, default=None, help="Number of warmup epochs (defaults to min(5, max(1, epochs//10)) for cosine, else max(1, int(0.1*epochs))).")
     p.add_argument("--early-stopping-patience", type=int, default=0, help="Stop training after this many epochs without Val Macro-AUPRC improvement (0 disables).")
 

@@ -4,45 +4,38 @@
 #SBATCH --cpus-per-task=8           # Request 8 CPU cores for dataloading
 #SBATCH --mem=32G                   # Request 32GB total memory
 #SBATCH --gres=gpu:1                # Request 1 GPU
-#SBATCH --time=23:59:00             # Max time limit (fits standard 24h partitions)
-#SBATCH --job-name=optuna_v2
+#SBATCH --time=23:59:00             # Max time limit (fits 3-trial 100-epoch shards comfortably)
+#SBATCH --job-name=optuna_v3
 #SBATCH --array=0-17%4              # 54 trials across 18 shards (3 trials/shard, max 4 concurrent B200s)
-#SBATCH --output=logs/optuna_v2_%A_%a.out
-#SBATCH --error=logs/optuna_v2_%A_%a.err
+#SBATCH --output=logs/optuna_v3_%A_%a.out
+#SBATCH --error=logs/optuna_v3_%A_%a.err
 
 # ==============================================================================
-# SLURM ARRAY SUBMISSION FOR DISTRIBUTED OPTUNA HPO v2 (54 TRIALS, 50 EPOCHS)
+# SLURM ARRAY SUBMISSION FOR DISTRIBUTED OPTUNA HPO v3 (54 TRIALS, 100 EPOCHS)
 #
-# v2 upgrades:
-#   - constant_liar=True + per-shard sampler seed (eliminates duplicate trials)
-#   - 50 full epochs (no early stopping, no pruning; best val checkpoint used)
-#   - Extended backbone_lr [2e-6, 8e-5], dropout [0.10, 0.45], drop_path up to 0.25
-#   - graph_grid_size in {4, 8, 16} (sdpa/q2l), ffn_mult in {2, 4} (sdpa/mlp/q2l),
-#     prior_init_scale in {0.0, 0.5, 1.0} (sdpa/uvit)
-#   - Separate study dir optuna_v2_<arch>_img_ctx_ep50_s<seed> (won't touch v1)
+# v3 upgrades (informed by v2 216-trial results & legacy GAT paper):
+#   - 100 full epochs (no early stopping, no pruning; best val checkpoint used)
+#   - lr_schedule in {cosine, constant}, warmup_epochs in {5, 10}
+#   - backbone_lr [5e-7, 5e-5], weight_decay [0.01, 0.20], ema up to 0.998
+#   - drop_path_rate in {0.05..0.30}, kd_feat_weight in {0.0, 0.2, 0.5}
+#   - Equal-cardinality depth ranges: {3,4,5} (sdpa) vs {1,2,3} (q2l/mlp)
+#   - Focused graph_grid_size {8, 16}, prior_init_scale {0.0, 0.25, 0.5},
+#     fusion_start_layer {0, 3, 6}, ffn_mult=2 fixed
+#   - Anchors seeded with each architecture's exact v2 winner (Slot 0)
+#   - Separate study dir optuna_v3_<arch>_img_ctx_ep100_s<seed>
 #
 # Usage:
 #   sbatch [--array=RANGE] submit_optuna_tuning.sh [SEED] [ARCH] [EXTRA_ARGS...]
 #
 # Examples:
-#   # 1. Run all 4 architectures on the 4x B200 cluster (54 unique trials each):
-#   sbatch submit_optuna_tuning.sh 42 sdpa
-#   sbatch submit_optuna_tuning.sh 42 mlp
-#   sbatch submit_optuna_tuning.sh 42 q2l
-#   sbatch submit_optuna_tuning.sh 42 uvit
+#   # 1. Queue all 4 architectures sequentially across 4x B200s (~88h unattended):
+#   J1=$(sbatch --parsable submit_optuna_tuning.sh 42 sdpa)
+#   J2=$(sbatch --parsable --dependency=afterany:$J1 submit_optuna_tuning.sh 42 mlp)
+#   J3=$(sbatch --parsable --dependency=afterany:$J2 submit_optuna_tuning.sh 42 q2l)
+#   J4=$(sbatch --parsable --dependency=afterany:$J3 submit_optuna_tuning.sh 42 uvit)
 #
-#   # 2. Optional: split shard 0 to local Windows PC (3 trials) + 1-17 on SLURM:
-#   sbatch --array=1-17%4 submit_optuna_tuning.sh 42 sdpa
-#   python tune_optuna.py --root "data/BRSET" --architecture sdpa \
-#       --total-trials 54 --split-total 18 --split-index 0 --epochs 50 \
-#       --early-stopping-patience 0 --pruner none --wandb-mode online
-#
-#   # 3. Override W&B mode (e.g. if compute nodes have no internet):
+#   # 2. Override W&B mode (e.g. if compute nodes have no internet):
 #   sbatch submit_optuna_tuning.sh 42 sdpa --wandb-mode offline
-#
-#   # 4. Merge PC and SLURM trial_records/ (if split):
-#   python tune_optuna.py --summarize-only \
-#       --merge-dirs "<pc_optuna_dir>" "<slurm_optuna_dir>" --output-dir "<merged_dir>"
 # ==============================================================================
 
 # 1. Activate Environment
@@ -56,9 +49,9 @@ SEED=${1:-42}
 ARCH=${2:-sdpa}                      # Options: 'sdpa' (default), 'mlp', 'q2l', 'uvit'
 TOTAL_TRIALS=54                      # 54 total trials / 18 shards = 3 trials per shard
 SPLIT_TOTAL=18
-EPOCHS=50                            # Full 50-epoch cosine schedule, no early stopping
+EPOCHS=100                           # Full 100-epoch schedule, no early stopping
 ROOT="${BRSET_ROOT:-/users/sann7128/Graphless-Retinal-Classification/data/BRSET}"
-PROJECT="Optuna-Graphless-Multilabel-v2"
+PROJECT="Optuna-Graphless-Multilabel-v3"
 
 ARCH_LOWER=$(echo "$ARCH" | tr '[:upper:]' '[:lower:]')
 
@@ -80,13 +73,13 @@ case "$ARCH_LOWER" in
         ;;
 esac
 
-STUDY_NAME="optuna_v2_${ARCH_NAME}_img_ctx_ep${EPOCHS}_s${SEED}"
+STUDY_NAME="optuna_v3_${ARCH_NAME}_img_ctx_ep${EPOCHS}_s${SEED}"
 OUTPUT_DIR="${ROOT}/runs/${STUDY_NAME}"
 mkdir -p "$OUTPUT_DIR"
 
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 
-# 4. Run Distributed Optuna HPO v2
+# 4. Run Distributed Optuna HPO v3
 python tune_optuna.py \
     --root "$ROOT" \
     --output-dir "$OUTPUT_DIR" \

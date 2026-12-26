@@ -113,7 +113,7 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--image-size", type=int, default=512)
     p.add_argument("--patch-size", type=int, default=16)
     p.add_argument("--batch-size", type=int, default=16)
-    p.add_argument("--epochs", type=int, default=50)
+    p.add_argument("--epochs", type=int, default=100)
     p.add_argument("--early-stopping-patience", type=int, default=0)
     p.add_argument("--teacher-model", type=str, default="retfound_mae", choices=["retfound_mae", "none"])
     p.add_argument("--teacher-image-size", type=int, default=224)
@@ -210,6 +210,13 @@ def _parse_dim_heads(spec: str) -> Tuple[int, int]:
     return int(dim_s), int(heads_s)
 
 
+def _num_layers_choices(architecture: str) -> List[int]:
+    """Equal-cardinality matched depth ranges: {3,4,5} for sdpa (3-stage graph hops), {1,2,3} for q2l/mlp."""
+    if architecture == "sdpa":
+        return [3, 4, 5]
+    return [1, 2, 3]
+
+
 def _graph_grid_choices(
     architecture: str,
     use_image_features: bool,
@@ -223,7 +230,7 @@ def _graph_grid_choices(
         return []
     native = image_size // patch_size
     min_g = max(4, int(teacher_spatial_grid)) if use_kd else 4
-    candidates = sorted({g for g in (4, 8, 16) if min_g <= g <= native and image_size % g == 0})
+    candidates = sorted({g for g in (8, 16) if min_g <= g <= native and image_size % g == 0})
     if not candidates and min_g <= native and image_size % native == 0:
         candidates = [native]
     return candidates
@@ -238,27 +245,27 @@ def get_search_distributions(
     patch_size: int = 16,
     teacher_spatial_grid: int = 4,
 ) -> Dict[str, BaseDistribution]:
-    """Exact Optuna v2 distributions for sampling and safe cross-machine record import."""
+    """Exact Optuna v3 distributions for sampling and safe cross-machine record import."""
     dists: Dict[str, BaseDistribution] = {
         "lr": FloatDistribution(5e-5, 8e-4, log=True),
+        "lr_schedule": CategoricalDistribution(["cosine", "constant"]),
+        "warmup_epochs": CategoricalDistribution([5, 10]),
         "dropout": FloatDistribution(0.10, 0.45, step=0.05),
-        "weight_decay": FloatDistribution(0.01, 0.15, log=True),
-        "ema_decay": CategoricalDistribution([0.0, 0.99, 0.995]),
-        "warmup_epochs": CategoricalDistribution([3, 5]),
+        "weight_decay": FloatDistribution(0.01, 0.20, log=True),
+        "ema_decay": CategoricalDistribution([0.0, 0.99, 0.995, 0.998]),
     }
     if is_pretrained_vit and use_image_features:
-        dists["backbone_lr"] = FloatDistribution(2e-6, 8e-5, log=True)
-        dists["drop_path_rate"] = CategoricalDistribution([0.0, 0.05, 0.1, 0.15, 0.2, 0.25])
+        dists["backbone_lr"] = FloatDistribution(5e-7, 5e-5, log=True)
+        dists["drop_path_rate"] = CategoricalDistribution([0.05, 0.1, 0.15, 0.2, 0.25, 0.3])
     if use_kd:
-        dists["kd_feat_weight"] = CategoricalDistribution([0.0, 0.2, 0.5, 1.0])
+        dists["kd_feat_weight"] = CategoricalDistribution([0.0, 0.2, 0.5])
     if architecture == "unified_vit":
-        dists["fusion_start_layer"] = CategoricalDistribution([0, 6, 9])
+        dists["fusion_start_layer"] = CategoricalDistribution([0, 3, 6])
     else:
         dists["dim_heads"] = CategoricalDistribution(["192x3", "256x4", "384x6"])
-        dists["num_layers"] = CategoricalDistribution([1, 2, 3])
-        dists["ffn_mult"] = CategoricalDistribution([2, 4])
+        dists["num_layers"] = CategoricalDistribution(_num_layers_choices(architecture))
     if architecture in ("sdpa", "unified_vit"):
-        dists["prior_init_scale"] = CategoricalDistribution([0.0, 0.5, 1.0])
+        dists["prior_init_scale"] = CategoricalDistribution([0.0, 0.25, 0.5])
     grid_choices = _graph_grid_choices(architecture, use_image_features, image_size, patch_size, teacher_spatial_grid, use_kd)
     if len(grid_choices) > 1:
         dists["graph_grid_size"] = CategoricalDistribution(grid_choices)
@@ -275,28 +282,29 @@ def sample_hyperparams(
     patch_size: int = 16,
     teacher_spatial_grid: int = 4,
 ) -> Dict[str, Any]:
-    """Samples one hyperparameter dict from the equal-budget v2 search space."""
+    """Samples one hyperparameter dict from the equal-budget v3 search space."""
     params: Dict[str, Any] = {
         "lr": float(trial.suggest_float("lr", 5e-5, 8e-4, log=True)),
+        "lr_schedule": str(trial.suggest_categorical("lr_schedule", ["cosine", "constant"])),
+        "warmup_epochs": int(trial.suggest_categorical("warmup_epochs", [5, 10])),
         "dropout": float(trial.suggest_float("dropout", 0.10, 0.45, step=0.05)),
-        "weight_decay": float(trial.suggest_float("weight_decay", 0.01, 0.15, log=True)),
-        "ema_decay": float(trial.suggest_categorical("ema_decay", [0.0, 0.99, 0.995])),
-        "warmup_epochs": int(trial.suggest_categorical("warmup_epochs", [3, 5])),
+        "weight_decay": float(trial.suggest_float("weight_decay", 0.01, 0.20, log=True)),
+        "ema_decay": float(trial.suggest_categorical("ema_decay", [0.0, 0.99, 0.995, 0.998])),
     }
     if is_pretrained_vit and use_image_features:
-        params["backbone_lr"] = float(trial.suggest_float("backbone_lr", 2e-6, 8e-5, log=True))
-        params["drop_path_rate"] = float(trial.suggest_categorical("drop_path_rate", [0.0, 0.05, 0.1, 0.15, 0.2, 0.25]))
+        params["backbone_lr"] = float(trial.suggest_float("backbone_lr", 5e-7, 5e-5, log=True))
+        params["drop_path_rate"] = float(trial.suggest_categorical("drop_path_rate", [0.05, 0.1, 0.15, 0.2, 0.25, 0.3]))
     else:
         params["backbone_lr"] = None
         params["drop_path_rate"] = 0.0
 
     if use_kd:
-        params["kd_feat_weight"] = float(trial.suggest_categorical("kd_feat_weight", [0.0, 0.2, 0.5, 1.0]))
+        params["kd_feat_weight"] = float(trial.suggest_categorical("kd_feat_weight", [0.0, 0.2, 0.5]))
     else:
         params["kd_feat_weight"] = 0.0
 
     if architecture == "unified_vit":
-        params["fusion_start_layer"] = int(trial.suggest_categorical("fusion_start_layer", [0, 6, 9]))
+        params["fusion_start_layer"] = int(trial.suggest_categorical("fusion_start_layer", [0, 3, 6]))
         params["dim_heads"] = None
         params["hidden_dim"] = 384
         params["heads"] = 6
@@ -308,12 +316,12 @@ def sample_hyperparams(
         params["dim_heads"] = dh
         params["hidden_dim"] = h_dim
         params["heads"] = h_heads
-        params["num_layers"] = int(trial.suggest_categorical("num_layers", [1, 2, 3]))
-        params["ffn_mult"] = int(trial.suggest_categorical("ffn_mult", [2, 4]))
+        params["num_layers"] = int(trial.suggest_categorical("num_layers", _num_layers_choices(architecture)))
+        params["ffn_mult"] = 2
         params["fusion_start_layer"] = None
 
     if architecture in ("sdpa", "unified_vit"):
-        params["prior_init_scale"] = float(trial.suggest_categorical("prior_init_scale", [0.0, 0.5, 1.0]))
+        params["prior_init_scale"] = float(trial.suggest_categorical("prior_init_scale", [0.0, 0.25, 0.5]))
     else:
         params["prior_init_scale"] = None
 
@@ -334,26 +342,34 @@ def get_anchor_configs(
     patch_size: int = 16,
     teacher_spatial_grid: int = 4,
 ) -> List[Dict[str, Any]]:
-    """Four v1-informed anchor configurations assigned deterministically to slots 0..3."""
+    """Four architecture-aware v2-informed anchor configurations assigned deterministically to slots 0..3."""
     grid_choices = _graph_grid_choices(architecture, use_image_features, image_size, patch_size, teacher_spatial_grid, use_kd)
+    v2_winner_by_arch = {
+        "sdpa": dict(lr=3.31e-4, backbone_lr=2.69e-6, dropout=0.10, weight_decay=0.141, drop_path_rate=0.2, ema_decay=0.995, kd_feat_weight=0.0, warmup_epochs=5, lr_schedule="cosine", dim_heads="192x3", num_layers=3, fusion_start_layer=0, graph_grid_size=8, prior_init_scale=0.5),
+        "late_fusion_mlp": dict(lr=1.53e-4, backbone_lr=4.00e-6, dropout=0.40, weight_decay=0.016, drop_path_rate=0.15, ema_decay=0.99, kd_feat_weight=0.5, warmup_epochs=5, lr_schedule="cosine", dim_heads="384x6", num_layers=1, fusion_start_layer=0, graph_grid_size=16, prior_init_scale=0.0),
+        "query2label": dict(lr=5.93e-4, backbone_lr=2.36e-6, dropout=0.10, weight_decay=0.031, drop_path_rate=0.2, ema_decay=0.99, kd_feat_weight=0.0, warmup_epochs=5, lr_schedule="cosine", dim_heads="256x4", num_layers=1, fusion_start_layer=0, graph_grid_size=16, prior_init_scale=0.0),
+        "unified_vit": dict(lr=4.71e-4, backbone_lr=5.77e-6, dropout=0.10, weight_decay=0.052, drop_path_rate=0.25, ema_decay=0.0, kd_feat_weight=0.2, warmup_epochs=5, lr_schedule="cosine", dim_heads="384x6", num_layers=1, fusion_start_layer=0, graph_grid_size=16, prior_init_scale=0.0),
+    }
+    anchor0 = v2_winner_by_arch.get(architecture, v2_winner_by_arch["sdpa"])
     raw_anchors = [
-        # Anchor 0: v1 SDPA winner (16x16 grid, L3, full prior scale, slow backbone)
-        dict(lr=2.8e-4, backbone_lr=8.5e-6, dropout=0.30, weight_decay=0.06, drop_path_rate=0.15, ema_decay=0.995, kd_feat_weight=0.5, warmup_epochs=5, dim_heads="384x6", num_layers=3, ffn_mult=2, fusion_start_layer=9, graph_grid_size=16, prior_init_scale=1.0),
-        # Anchor 1: v1 MLP winner style + 8x8 grid + gentle 0.5 prior
-        dict(lr=3.3e-4, backbone_lr=2.0e-5, dropout=0.30, weight_decay=0.015, drop_path_rate=0.20, ema_decay=0.99, kd_feat_weight=0.0, warmup_epochs=3, dim_heads="384x6", num_layers=2, ffn_mult=2, fusion_start_layer=6, graph_grid_size=8, prior_init_scale=0.5),
-        # Anchor 2: ffn_mult=4 + 4x4 coarse grid + zero-init prior + ultra-low bb_lr
-        dict(lr=2.0e-4, backbone_lr=5.0e-6, dropout=0.35, weight_decay=0.08, drop_path_rate=0.20, ema_decay=0.995, kd_feat_weight=0.5, warmup_epochs=5, dim_heads="384x6", num_layers=3, ffn_mult=4, fusion_start_layer=0, graph_grid_size=4, prior_init_scale=0.0),
-        # Anchor 3: no-EMA + high-dropout + ffn_mult=4 + 16x16 grid
-        dict(lr=1.5e-4, backbone_lr=1.2e-5, dropout=0.40, weight_decay=0.05, drop_path_rate=0.15, ema_decay=0.0, kd_feat_weight=0.0, warmup_epochs=3, dim_heads="384x6", num_layers=3, ffn_mult=4, fusion_start_layer=9, graph_grid_size=16, prior_init_scale=0.5),
+        # Anchor 0: exact v2 winner per architecture (cosine, warmup=5)
+        anchor0,
+        # Anchor 1: v2 #2 style (16x16 grid, constant LR, warmup=10)
+        dict(lr=3.0e-4, backbone_lr=2.0e-6, dropout=0.15, weight_decay=0.04, drop_path_rate=0.2, ema_decay=0.995, kd_feat_weight=0.0, warmup_epochs=10, lr_schedule="constant", dim_heads="384x6", num_layers=(3 if architecture == "sdpa" else 1), fusion_start_layer=0, graph_grid_size=16, prior_init_scale=0.0),
+        # Anchor 2: deeper graph (L=4 sdpa / L=2 others) + ema=0.998 + bb_lr=1.0e-6 + cosine
+        dict(lr=2.5e-4, backbone_lr=1.0e-6, dropout=0.20, weight_decay=0.08, drop_path_rate=0.25, ema_decay=0.998, kd_feat_weight=0.0, warmup_epochs=10, lr_schedule="cosine", dim_heads="384x6", num_layers=(4 if architecture == "sdpa" else 2), fusion_start_layer=3, graph_grid_size=16, prior_init_scale=0.25),
+        # Anchor 3: deepest graph (L=5 sdpa / L=2 others) + constant LR + kd=0.2
+        dict(lr=2.0e-4, backbone_lr=1.5e-6, dropout=0.25, weight_decay=0.10, drop_path_rate=0.20, ema_decay=0.995, kd_feat_weight=0.2, warmup_epochs=5, lr_schedule="constant", dim_heads="192x3", num_layers=(5 if architecture == "sdpa" else 2), fusion_start_layer=6, graph_grid_size=8, prior_init_scale=0.25),
     ]
     cleaned: List[Dict[str, Any]] = []
     for a in raw_anchors:
         entry: Dict[str, Any] = {
             "lr": float(a["lr"]),
+            "lr_schedule": str(a["lr_schedule"]),
+            "warmup_epochs": int(a["warmup_epochs"]),
             "dropout": float(a["dropout"]),
             "weight_decay": float(a["weight_decay"]),
             "ema_decay": float(a["ema_decay"]),
-            "warmup_epochs": int(a["warmup_epochs"]),
         }
         if is_pretrained_vit and use_image_features:
             entry["backbone_lr"] = float(a["backbone_lr"])
@@ -365,7 +381,6 @@ def get_anchor_configs(
         else:
             entry["dim_heads"] = str(a["dim_heads"])
             entry["num_layers"] = int(a["num_layers"])
-            entry["ffn_mult"] = int(a["ffn_mult"])
         if architecture in ("sdpa", "unified_vit"):
             entry["prior_init_scale"] = float(a["prior_init_scale"])
         if len(grid_choices) > 1:
@@ -502,6 +517,8 @@ def _build_train_command_str(best_rec: Dict[str, Any], is_windows: bool) -> str:
         parts.append(f"--kd-feat-weight {hp['kd_feat_weight']}")
     if best_rec["architecture"] == "unified_vit" and hp.get("fusion_start_layer") is not None:
         parts.append(f"--fusion-start-layer {hp['fusion_start_layer']}")
+    if hp.get("lr_schedule") is not None:
+        parts.append(f"--lr-schedule {hp['lr_schedule']}")
     if hp.get("ffn_mult") is not None:
         parts.append(f"--ffn-mult {hp['ffn_mult']}")
     if hp.get("prior_init_scale") is not None:
@@ -545,8 +562,8 @@ def summarize_optuna_results(source_dirs: Sequence[Path], out_dir: Path) -> Opti
     records.sort(key=_sort_key, reverse=True)
     rows: List[Dict[str, Any]] = []
     md_lines = [
-        "| Slot | State | Anchor | BestEp/Ran | Val AUPRC | Val AUROC | Val CalF1 | Val ECE (Raw->TS) | Val Loss | LR | BB LR | Dim/H | Grid | L | FFN | PInit | Drop | WD | DP | EMA | KD_w | Warmup | Fusion |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Slot | State | Anchor | BestEp/Ran | Val AUPRC | Val AUROC | Val CalF1 | Val ECE (Raw->TS) | Val Loss | LR | BB LR | Sched | Dim/H | Grid | L | FFN | PInit | Drop | WD | DP | EMA | KD_w | Warmup | Fusion |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in records:
         hp = r.get("hyperparameters", {})
@@ -559,6 +576,7 @@ def summarize_optuna_results(source_dirs: Sequence[Path], out_dir: Path) -> Opti
         fmt4 = lambda x: f"{float(x):.4f}" if x is not None and not math.isnan(float(x)) else "N/A"
         fmt_lr = lambda x: f"{float(x):.2e}" if x is not None else "N/A"
         dim_h = f"{hp.get('hidden_dim')}/{hp.get('heads')}"
+        sched_s = str(hp.get("lr_schedule", "cosine"))
         g_val = hp.get("graph_grid_size")
         grid_s = f"{g_val}x{g_val}" if g_val is not None else "-"
         ffn_s = str(hp.get("ffn_mult")) if hp.get("ffn_mult") is not None else "-"
@@ -587,7 +605,7 @@ def summarize_optuna_results(source_dirs: Sequence[Path], out_dir: Path) -> Opti
         md_lines.append(
             f"| {r['slot_id']:03d} | {r.get('state')} | {'Y' if r.get('is_anchor') else '-'} | "
             f"{r.get('best_epoch', '-')}/{r.get('epochs_ran', '-')} | {fmt4(auprc)} | {fmt4(auroc)} | "
-            f"{fmt4(calf1)} | {ece_s} | {fmt4(vloss)} | {fmt_lr(hp.get('lr'))} | {fmt_lr(hp.get('backbone_lr'))} | "
+            f"{fmt4(calf1)} | {ece_s} | {fmt4(vloss)} | {fmt_lr(hp.get('lr'))} | {fmt_lr(hp.get('backbone_lr'))} | {sched_s} | "
             f"{dim_h} | {grid_s} | {hp.get('num_layers')} | {ffn_s} | {pinit_s} | {hp.get('dropout')} | {float(hp.get('weight_decay', 0.0)):.3f} | "
             f"{hp.get('drop_path_rate')} | {hp.get('ema_decay')} | {hp.get('kd_feat_weight')} | "
             f"{hp.get('warmup_epochs')} | {fusion_s} |"
@@ -797,11 +815,12 @@ def run_single_trial(
     eff_kd_weight = float(hp.get("kd_feat_weight", 0.0))
     active_kd_cache = kd_teacher_cache if (kd_teacher_cache is not None and eff_kd_weight > 0.0) else None
     warmup_epochs = min(max(1, int(hp["warmup_epochs"])), max(1, args.epochs - 1)) if args.epochs > 1 else 1
+    lr_schedule = str(hp.get("lr_schedule", "cosine"))
     ema_decay = float(hp["ema_decay"])
 
     print(
         f"\n================ TRIAL SLOT {slot_id:03d} ({'ANCHOR' if is_anchor else 'OPTUNA'}) ================\n"
-        f"arch={args.architecture} | mod={args.modality} | lr={hp['lr']:.2e} | bb_lr={hp.get('backbone_lr')} | "
+        f"arch={args.architecture} | mod={args.modality} | lr={hp['lr']:.2e} | bb_lr={hp.get('backbone_lr')} | sched={lr_schedule} | "
         f"dim={hp['hidden_dim']} | heads={hp['heads']} | L={hp['num_layers']} | drop={hp['dropout']} | "
         f"wd={hp['weight_decay']:.4f} | dp={hp['drop_path_rate']} | ema={ema_decay} | kd_w={eff_kd_weight} | "
         f"warmup={warmup_epochs} | fusion_start={hp.get('fusion_start_layer')} | grid={hp.get('graph_grid_size')} | "
@@ -829,6 +848,7 @@ def run_single_trial(
         "dropout": float(hp["dropout"]),
         "learning_rate": float(hp["lr"]),
         "backbone_lr": hp.get("backbone_lr"),
+        "lr_schedule": lr_schedule,
         "weight_decay": float(hp["weight_decay"]),
         "drop_path_rate": float(hp["drop_path_rate"]),
         "ema_decay": ema_decay,
@@ -915,7 +935,7 @@ def run_single_trial(
         warmup_sched = torch.optim.lr_scheduler.LinearLR(
             optimizer, start_factor=0.01, end_factor=1.0, total_iters=warmup_epochs
         )
-        if args.epochs > warmup_epochs:
+        if lr_schedule == "cosine" and args.epochs > warmup_epochs:
             cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
                 optimizer, T_max=(args.epochs - warmup_epochs), eta_min=1e-6
             )
@@ -1132,7 +1152,7 @@ def main() -> None:
     else:
         image_dir = (root / "fundus_photos_512").resolve()
 
-    args.study_name = args.study_name or f"optuna_v2_{args.architecture}_{args.modality}_ep{args.epochs}_s{args.seed}"
+    args.study_name = args.study_name or f"optuna_v3_{args.architecture}_{args.modality}_ep{args.epochs}_s{args.seed}"
     output_dir = (args.output_dir or (root / "runs" / args.study_name)).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     records_dir = output_dir / "trial_records"
